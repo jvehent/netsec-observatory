@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jvehent/netsec-observatory/internal/analyzer"
 	"github.com/jvehent/netsec-observatory/internal/dnsprobe"
 	"github.com/jvehent/netsec-observatory/internal/iana"
 	"github.com/jvehent/netsec-observatory/internal/model"
@@ -34,6 +35,8 @@ type ScanOptions struct {
 	DisableHTTP          bool
 	DisableChainAnalysis bool // Set true on stateless remote Pi agents so WebPKI/trustsim runs centrally on Orchestrator
 	RefsDir              string
+	SharedSimulator      *trustsim.Simulator
+	SharedRefs           *refsync.Bundle
 	HTTPPort             int // Default 80; <0 skips Port 80 redirect check
 	UserAgent            string
 }
@@ -228,31 +231,37 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 		out.Endpoints = append(out.Endpoints, ep)
 	}
 
-	// 5. WebPKI Parsing, zlint, 3-channel SCT Verification, and Chrome & Firefox Browser Trust Simulation
-	if !e.opts.DisableChainAnalysis && len(out.ObservedRawChains) > 0 {
-		var refs *refsync.Bundle
-		if e.opts.RefsDir != "" {
-			refs, _ = refsync.LoadBundleFromDir(e.opts.RefsDir)
-		} else {
-			refs, _ = refsync.DefaultBundle()
-		}
-		if sim, simErr := trustsim.NewSimulator(trustsim.Options{
-			Refs:            refs,
-			RunZLint:        true,
-			EnableChromeAIA: true,
-		}); simErr == nil {
-			evalHost := ""
-			if net.ParseIP(host) == nil {
-				evalHost = host
+	// 5. WebPKI Parsing, zlint, 3-channel SCT Verification, Chrome & Firefox Browser Trust Simulation,
+	//    and Milestone 4 Deterministic Security Analyzers
+	if !e.opts.DisableChainAnalysis {
+		refs := e.opts.SharedRefs
+		if refs == nil {
+			if e.opts.RefsDir != "" {
+				refs, _ = refsync.LoadBundleFromDir(e.opts.RefsDir)
+			} else {
+				refs, _ = refsync.DefaultBundle()
 			}
-			for _, ch := range out.ObservedRawChains {
-				chainHost := evalHost
-				if ch.Persona == "no-sni" {
-					chainHost = evalHost
+		}
+		if len(out.ObservedRawChains) > 0 {
+			sim := e.opts.SharedSimulator
+			if sim == nil {
+				sim, _ = trustsim.NewSimulator(trustsim.Options{
+					Refs:            refs,
+					RunZLint:        true,
+					EnableChromeAIA: true,
+				})
+			}
+			if sim != nil {
+				evalHost := ""
+				if net.ParseIP(host) == nil {
+					evalHost = host
 				}
-				out.ChainAnalyses = append(out.ChainAnalyses, sim.EvaluateChain(ctx, ch, chainHost))
+				for _, ch := range out.ObservedRawChains {
+					out.ChainAnalyses = append(out.ChainAnalyses, sim.EvaluateChain(ctx, ch, evalHost))
+				}
 			}
 		}
+		out.Analysis = analyzer.Evaluate(out, refs)
 	}
 
 	out.DurationMs = time.Since(start).Milliseconds()

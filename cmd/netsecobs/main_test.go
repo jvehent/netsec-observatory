@@ -113,6 +113,20 @@ func TestCLIScanAndSaveVerbatimRawChains(t *testing.T) {
 			}
 		}
 	}
+
+	// Verify `--assert trusted` returns exit code 2 against a self-signed (untrusted) local test listener
+	assertFailCode := run([]string{
+		"scan",
+		"--allow-private",
+		"--no-quic",
+		"--http-port", "-1",
+		"--no-color",
+		"--assert", "trusted",
+		fmt.Sprintf("127.0.0.1:%d", port),
+	})
+	if assertFailCode != 2 {
+		t.Fatalf("expected --assert trusted against self-signed cert to exit 2, got %d", assertFailCode)
+	}
 }
 
 func TestLiveScanJVehentOrg(t *testing.T) {
@@ -123,6 +137,7 @@ func TestLiveScanJVehentOrg(t *testing.T) {
 	code := run([]string{
 		"scan",
 		"--no-color",
+		"--assert", "trusted",
 		"--save-chains", chainsDir,
 		"j.vehent.org",
 	})

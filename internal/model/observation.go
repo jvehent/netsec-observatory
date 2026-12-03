@@ -202,4 +202,5 @@ type RawScanObservation struct {
 	Endpoints         []EndpointObservation `json:"endpoints,omitempty"`
 	ObservedRawChains []RawCertChain        `json:"observed_raw_chains,omitempty"`
 	ChainAnalyses     []ChainAnalysis       `json:"chain_analyses,omitempty"`
+	Analysis          *AnalysisBundle       `json:"analysis,omitempty"`
 }

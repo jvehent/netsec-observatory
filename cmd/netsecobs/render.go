@@ -240,6 +240,9 @@ func renderScanObservation(w io.Writer, obs *model.RawScanObservation, savedChai
 	if len(obs.ChainAnalyses) > 0 {
 		renderChainAnalyses(w, obs.ChainAnalyses, pal)
 	}
+	if obs.Analysis != nil {
+		renderAnalysisBundle(w, obs.Analysis, pal)
+	}
 	if len(savedChainFiles) > 0 {
 		fmt.Fprintf(w, "\nSaved %d raw chain artifact(s) to disk:\n", len(savedChainFiles))
 		for _, f := range savedChainFiles {
@@ -356,4 +359,77 @@ func truncateErr(s string) string {
 		return s[:87] + "..."
 	}
 	return s
+}
+
+func renderAnalysisBundle(w io.Writer, b *model.AnalysisBundle, pal palette) {
+	gradeColor := pal.green
+	switch b.OverallGrade {
+	case "B", "C":
+		gradeColor = pal.yellow
+	case "D", "F", "T", "M":
+		gradeColor = pal.red
+	}
+
+	fmt.Fprintf(w, "\n%s=== Security & Post-Quantum Readiness Assessment ===%s\n", pal.bold, pal.reset)
+	fmt.Fprintf(w, "Overall Grade     : %s%s%s\n", gradeColor, b.OverallGrade, pal.reset)
+
+	pqcBadge := pal.yellow + string(b.PQC.KexStatus) + pal.reset
+	if b.PQC.PQCReady {
+		pqcBadge = pal.green + string(b.PQC.KexStatus) + pal.reset
+	} else if b.PQC.KexStatus == model.PQCKexWeakOrStatic || b.PQC.PQCMiddleboxIntolerant {
+		pqcBadge = pal.red + string(b.PQC.KexStatus) + pal.reset
+	}
+	fmt.Fprintf(w, "PQC KEX Status    : %s (score=%d/100, pp_26_4956=%v, cnsa2=%v, leaf_auth=%s)\n",
+		pqcBadge, b.PQC.Score, b.PQC.PP264956Compliant, b.PQC.CNSA2Compliant, b.PQC.AuthStatus)
+	if len(b.PQC.SupportedPQCKEMs) > 0 {
+		fmt.Fprintf(w, "PQC KEMs          : %s (preferred=%s)\n", strings.Join(b.PQC.SupportedPQCKEMs, ", "), b.PQC.PreferredPQCKEM)
+	}
+
+	mozBadge := pal.green + string(b.Mozilla.AchievedLevel) + pal.reset
+	if b.Mozilla.AchievedLevel == model.MozillaLevelOld {
+		mozBadge = pal.yellow + string(b.Mozilla.AchievedLevel) + pal.reset
+	} else if b.Mozilla.AchievedLevel == model.MozillaLevelNonCompliant {
+		mozBadge = pal.red + string(b.Mozilla.AchievedLevel) + pal.reset
+	}
+	fmt.Fprintf(w, "Mozilla TLS Level : %s\n", mozBadge)
+	for _, step := range b.Mozilla.OperatorDiff {
+		fmt.Fprintf(w, "  -> remediation  : %s\n", step)
+	}
+
+	caaNote := "absent"
+	if b.HTTPDNS.CAAPresent {
+		caaNote = "present"
+		if b.HTTPDNS.CAAAuthorizesIssuer != nil {
+			caaNote = fmt.Sprintf("present (authorizes %s = %v)", b.HTTPDNS.ObservedIssuerDomain, *b.HTTPDNS.CAAAuthorizesIssuer)
+		}
+	}
+	fmt.Fprintf(w, "Policy Hygiene    : hsts=%s (preload_eligible=%v) | caa=%s | ech=%v/%v | h3=%v\n",
+		b.HTTPDNS.HSTSStatus, b.HTTPDNS.HSTSPreloadEligible, caaNote, b.HTTPDNS.ECHAdvertised, b.HTTPDNS.ECHAccepted, b.HTTPDNS.HTTP3Supported)
+
+	if len(b.Findings) > 0 {
+		fmt.Fprintf(w, "\n%s--- Findings (%d) ---%s\n", pal.bold, len(b.Findings), pal.reset)
+		for _, f := range b.Findings {
+			sevCol := pal.cyan
+			switch f.Severity {
+			case model.SeverityCritical, model.SeverityHigh:
+				sevCol = pal.red
+			case model.SeverityMedium:
+				sevCol = pal.yellow
+			case model.SeverityLow:
+				sevCol = pal.cyan
+			}
+			fmt.Fprintf(w, "  [%s%-8s%s] %-32s %s\n", sevCol, strings.ToUpper(string(f.Severity)), pal.reset, f.Code, f.Title)
+		}
+	}
+
+	if a := b.Assertion; a != nil {
+		if a.Passed {
+			fmt.Fprintf(w, "\n%sASSERTION [%s]: PASS%s\n", pal.green, a.Profile, pal.reset)
+		} else {
+			fmt.Fprintf(w, "\n%sASSERTION [%s]: FAIL%s\n", pal.red, a.Profile, pal.reset)
+			for _, r := range a.Reasons {
+				fmt.Fprintf(w, "  - %s\n", r)
+			}
+		}
+	}
 }

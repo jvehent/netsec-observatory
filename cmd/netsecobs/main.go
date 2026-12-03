@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jvehent/netsec-observatory/internal/analyzer"
 	"github.com/jvehent/netsec-observatory/internal/model"
 	"github.com/jvehent/netsec-observatory/internal/refsync"
 	"github.com/jvehent/netsec-observatory/internal/tlshandshake"
@@ -34,7 +35,7 @@ func run(args []string) int {
 		printRootUsage(os.Stdout)
 		return 0
 	case "version", "--version":
-		fmt.Println("netsecobs v0.3.0 (Milestone 3)")
+		fmt.Println("netsecobs v0.4.0 (Milestone 4)")
 		return 0
 	case "scan":
 		return runScanCmd(args[1:])
@@ -81,9 +82,10 @@ func runScanCmd(args []string) int {
 		allowPrivate bool
 		resolversCSV string
 		timeout      time.Duration
-		saveChains   string
-		refsDir      string
-		noColor      bool
+		saveChains    string
+		refsDir       string
+		assertProfile string
+		noColor       bool
 	)
 
 	fs.BoolVar(&jsonOut, "json", false, "Output complete RawScanObservation as JSON")
@@ -101,6 +103,7 @@ func runScanCmd(args []string) int {
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "Per-probe connect and handshake timeout")
 	fs.StringVar(&saveChains, "save-chains", "", "Directory where verbatim raw certificate chains (.pem, .wire.bin, .ocsp.der) are written")
 	fs.StringVar(&refsDir, "refs-dir", "", "Optional directory of synced WebPKI reference feeds (defaults to embedded snapshot)")
+	fs.StringVar(&assertProfile, "assert", "", "Assert security policy profile (modern|intermediate|old|pqc-hybrid|cnsa2|trusted); exits 2 on violation")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI terminal colors")
 
 	reordered := reorderFlagsFirst(args, map[string]bool{
@@ -109,6 +112,7 @@ func runScanCmd(args []string) int {
 		"-timeout": true, "--timeout": true,
 		"-save-chains": true, "--save-chains": true,
 		"-refs-dir": true, "--refs-dir": true,
+		"-assert": true, "--assert": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		if err == flag.ErrHelp {
@@ -124,6 +128,12 @@ func runScanCmd(args []string) int {
 	if ipv4Only && ipv6Only {
 		fmt.Fprintln(os.Stderr, "error: --ipv4 and --ipv6 are mutually exclusive")
 		return 2
+	}
+	if assertProfile != "" {
+		if _, err := analyzer.EvaluateAssertion(&model.RawScanObservation{}, assertProfile); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
 	}
 
 	target := fs.Arg(0)
@@ -172,6 +182,19 @@ func runScanCmd(args []string) int {
 		savedFiles = files
 	}
 
+	var assertRes *model.AssertionResult
+	if assertProfile != "" {
+		ar, aErr := analyzer.EvaluateAssertion(obs, assertProfile)
+		if aErr != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", aErr)
+			return 2
+		}
+		assertRes = &ar
+		if obs.Analysis != nil {
+			obs.Analysis.Assertion = assertRes
+		}
+	}
+
 	if jsonOut {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -179,11 +202,17 @@ func runScanCmd(args []string) int {
 			fmt.Fprintf(os.Stderr, "json encode failed: %v\n", err)
 			return 1
 		}
+		if assertRes != nil && !assertRes.Passed {
+			return 2
+		}
 		return 0
 	}
 
 	useColor := !noColor && os.Getenv("NO_COLOR") == "" && isStdoutTerminal()
 	renderScanObservation(os.Stdout, obs, savedFiles, useColor)
+	if assertRes != nil && !assertRes.Passed {
+		return 2
+	}
 	return 0
 }
 

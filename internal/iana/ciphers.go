@@ -58,6 +58,12 @@ var SSLv2CipherSpecs = []SSLv2CipherSpec{
 const (
 	TLS_EMPTY_RENEGOTIATION_INFO_SCSV uint16 = 0x00FF
 	TLS_FALLBACK_SCSV                 uint16 = 0x5600
+
+	TLS_AES_128_GCM_SHA256       uint16 = 0x1301
+	TLS_AES_256_GCM_SHA384       uint16 = 0x1302
+	TLS_CHACHA20_POLY1305_SHA256 uint16 = 0x1303
+	TLS_AES_128_CCM_SHA256       uint16 = 0x1304
+	TLS_AES_128_CCM_8_SHA256     uint16 = 0x1305
 )
 
 var (
