@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Vet, Test, Diff-Verify & ARM64 Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (SHA-256 object format)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Go Vet (CGO_ENABLED=0)
+        run: make vet
+
+      - name: Unit & Integration Tests (with Race Detector)
+        run: go test -v -race -coverprofile=coverage.txt ./...
+
+      - name: Wire & OpenSSL Differential Verification
+        run: make test-diff-cipherscan
+
+      - name: Cross-Compile Static Binary for Raspberry Pi (linux/arm64)
+        run: |
+          make build-pi
+          file bin/diff-cipherscan-linux-arm64

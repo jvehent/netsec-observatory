@@ -1,0 +1,22 @@
+# Binaries & build artifacts
+/bin/
+/dist/
+/netsecobs
+/netsec-orchestrator
+/netsec-agent
+/diff-cipherscan
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local databases & runtime data
+/data/
+*.db
+*.db-shm
+*.db-wal
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
