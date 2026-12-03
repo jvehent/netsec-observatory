@@ -1,0 +1,43 @@
+[Unit]
+Description=NetSec Observatory Stateless Scanner Agent (Raspberry Pi / Tailscale)
+Documentation=https://github.com/jvehent/netsec-observatory
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+# Runs as an ephemeral unprivileged UID/GID with zero persistent disk writes to protect microSD flash
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadOnlyPaths=/
+
+# Hard memory ceiling well above the typical < 64 MB RSS at 35 workers
+MemoryMax=256M
+LimitNOFILE=65535
+
+Environment="GOGC=75"
+Environment="GOMEMLIMIT=200MiB"
+# Override ORCHESTRATOR_URL, VANTAGE_LABEL, or NETSECOBS_TOKEN in /etc/default/netsec-agent
+EnvironmentFile=-/etc/default/netsec-agent
+
+ExecStart=/usr/local/bin/netsec-agent \
+  --orchestrator=${ORCHESTRATOR_URL} \
+  --vantage=${VANTAGE_LABEL} \
+  --workers=35 \
+  --lease-batch=200 \
+  --submit-batch=50 \
+  --max-mbps=25
+
+Restart=always
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

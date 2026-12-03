@@ -46,4 +46,4 @@ jobs:
       - name: Cross-Compile Static Binaries for Raspberry Pi (linux/arm64)
         run: |
           make build-pi
-          file bin/netsecobs-linux-arm64 bin/netsec-orchestrator-linux-arm64 bin/diff-cipherscan-linux-arm64
+          file bin/netsecobs-linux-arm64 bin/netsec-orchestrator-linux-arm64 bin/netsec-agent-linux-arm64 bin/diff-cipherscan-linux-arm64

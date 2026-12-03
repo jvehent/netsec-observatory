@@ -38,6 +38,9 @@ func run(args []string) int {
 		campaignName    string
 		campaignMode    string
 		campaignProfile string
+		localWorkers    int
+		localVantage    string
+		localResolvers  string
 	)
 
 	fs.StringVar(&listenAddr, "listen", "127.0.0.1:8080", "HTTP listen address (bind to 127.0.0.1:8080 or Tailscale 100.x.y.z:8080)")
@@ -54,6 +57,9 @@ func run(args []string) int {
 	fs.StringVar(&campaignName, "campaign-name", "", "Optional name for --load-campaign")
 	fs.StringVar(&campaignMode, "campaign-mode", "any-vantage", "Campaign mode for --load-campaign (any-vantage | all-vantages)")
 	fs.StringVar(&campaignProfile, "campaign-profile", "standard", "Scan profile for --load-campaign (standard | fast | exhaustive)")
+	fs.IntVar(&localWorkers, "local-workers", 0, "Optional embedded local scanner worker count (for single-machine operation without separate netsec-agent)")
+	fs.StringVar(&localVantage, "local-vantage", "local", "Vantage label for embedded --local-workers")
+	fs.StringVar(&localResolvers, "local-resolver", "", "Optional comma-separated DNS resolvers for --local-workers")
 
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -145,6 +151,43 @@ func run(args []string) int {
 		}
 		close(errCh)
 	}()
+
+	if localWorkers > 0 {
+		agentURL := listenAddr
+		if strings.HasPrefix(agentURL, "0.0.0.0:") {
+			agentURL = "127.0.0.1:" + strings.TrimPrefix(agentURL, "0.0.0.0:")
+		} else if strings.HasPrefix(agentURL, ":") {
+			agentURL = "127.0.0.1" + agentURL
+		}
+		acfg := fleet.DefaultAgentConfig()
+		acfg.OrchestratorURL = "http://" + agentURL
+		acfg.AuthToken = authToken
+		acfg.AgentID = localVantage
+		acfg.VantageLabel = localVantage
+		acfg.Workers = localWorkers
+		if localWorkers > 100 {
+			acfg.LeaseBatchSize = 500
+			acfg.SubmitBatchSize = 100
+			acfg.ConnectTimeout = 2500 * time.Millisecond
+			acfg.HandshakeTimeout = 2500 * time.Millisecond
+		}
+		if localResolvers != "" {
+			for _, r := range strings.Split(localResolvers, ",") {
+				r = strings.TrimSpace(r)
+				if r != "" {
+					if !strings.Contains(r, ":") {
+						r += ":53"
+					}
+					acfg.DNSResolvers = append(acfg.DNSResolvers, r)
+				}
+			}
+		}
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			log.Printf("starting embedded local scanner agent (vantage=%s workers=%d) -> %s", localVantage, localWorkers, acfg.OrchestratorURL)
+			_ = fleet.NewAgent(acfg).Run(ctx)
+		}()
+	}
 
 	select {
 	case <-ctx.Done():

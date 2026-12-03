@@ -25,6 +25,7 @@ type Options struct {
 	ProbeGroups      bool
 	ProbeSigAlgs     bool
 	ProbeIntolerance bool
+	FastSurveyMode   bool // High-throughput Internet survey mode: full protocol/PQC/top-cipher/vuln coverage in ~10 probes
 	Dial             DialFunc
 }
 
@@ -39,10 +40,14 @@ func DefaultOptions() Options {
 	}
 }
 
+var globalKeyShareCache = newKeyShareCache()
+
 // Scanner executes Tier-1 raw wire-protocol SSLv2–TLS 1.3 + PQC probes against network endpoints.
 type Scanner struct {
-	opts     Options
-	ksCache  *keyShareCache
+	opts       Options
+	ksCache    *keyShareCache
+	tcpDead    bool
+	tcpChecked bool
 }
 
 // NewScanner constructs a Tier-1 Scanner with the given options.
@@ -55,7 +60,7 @@ func NewScanner(opts Options) *Scanner {
 	}
 	return &Scanner{
 		opts:    opts,
-		ksCache: newKeyShareCache(),
+		ksCache: globalKeyShareCache,
 	}
 }
 
@@ -188,6 +193,9 @@ func (s *Scanner) Probe(ctx context.Context, target string) (*model.TLSProbeRepo
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if s.tcpDead {
+			break
+		}
 		var verOrder model.ProtocolCipherOrder
 		var flights map[uint16]*ServerFlight
 		if ver == model.VersionTLS13 {
@@ -211,24 +219,26 @@ func (s *Scanner) Probe(ctx context.Context, target string) (*model.TLSProbeRepo
 	}
 
 	// 2. Probe SSLv2 (single-flight 3-byte cipher spec discovery)
-	if sslv2Hello, err := s.probeSSLv2(ctx, dialAddr, report); err == nil && sslv2Hello != nil && len(sslv2Hello.CipherSpecs) > 0 {
-		report.HasTLS = true
-		report.SupportedVersions = append(report.SupportedVersions, model.VersionSSL20)
-		if len(sslv2Hello.RawCertChain.RawChainPEM) > 0 && !seenChains[sslv2Hello.RawCertChain.ChainSHA256] {
-			seenChains[sslv2Hello.RawCertChain.ChainSHA256] = true
-			report.ObservedRawChains = append(report.ObservedRawChains, sslv2Hello.RawCertChain)
+	if !s.tcpDead {
+		if sslv2Hello, err := s.probeSSLv2(ctx, dialAddr, report); err == nil && sslv2Hello != nil && len(sslv2Hello.CipherSpecs) > 0 {
+			report.HasTLS = true
+			report.SupportedVersions = append(report.SupportedVersions, model.VersionSSL20)
+			if len(sslv2Hello.RawCertChain.RawChainPEM) > 0 && !seenChains[sslv2Hello.RawCertChain.ChainSHA256] {
+				seenChains[sslv2Hello.RawCertChain.ChainSHA256] = true
+				report.ObservedRawChains = append(report.ObservedRawChains, sslv2Hello.RawCertChain)
+			}
+			var sslv2Order model.ProtocolCipherOrder
+			sslv2Order.Protocol = model.VersionSSL20
+			sslv2Order.Ordering = model.OrderingServer
+			for _, specID := range sslv2Hello.CipherSpecs {
+				taggedID := 0x80000000 | specID
+				specInfo, _ := iana.LookupSSLv2Cipher(specID)
+				sslv2Order.CipherIDs = append(sslv2Order.CipherIDs, specID)
+				sslv2Order.CipherNames = append(sslv2Order.CipherNames, specInfo.OpenSSLName)
+				addCipherObservation(model.VersionSSL20, taggedID, true, nil)
+			}
+			report.PerVersionOrder = append(report.PerVersionOrder, sslv2Order)
 		}
-		var sslv2Order model.ProtocolCipherOrder
-		sslv2Order.Protocol = model.VersionSSL20
-		sslv2Order.Ordering = model.OrderingServer
-		for _, specID := range sslv2Hello.CipherSpecs {
-			taggedID := 0x80000000 | specID
-			specInfo, _ := iana.LookupSSLv2Cipher(specID)
-			sslv2Order.CipherIDs = append(sslv2Order.CipherIDs, specID)
-			sslv2Order.CipherNames = append(sslv2Order.CipherNames, specInfo.OpenSSLName)
-			addCipherObservation(model.VersionSSL20, taggedID, true, nil)
-		}
-		report.PerVersionOrder = append(report.PerVersionOrder, sslv2Order)
 	}
 
 	// Sort SupportedVersions chronologically (SSLv2 .. TLSv1.3) for clean reporting
@@ -260,12 +270,12 @@ func (s *Scanner) Probe(ctx context.Context, target string) (*model.TLSProbeRepo
 	}
 
 	// 4. Ephemeral Signature Algorithm Enumeration (TLS 1.2 ServerKeyExchange)
-	if s.opts.ProbeSigAlgs && slices.Contains(report.SupportedVersions, model.VersionTLS12) {
+	if s.opts.ProbeSigAlgs && !s.opts.FastSurveyMode && slices.Contains(report.SupportedVersions, model.VersionTLS12) {
 		s.probeTLS12SigAlgs(ctx, dialAddr, sni, report)
 	}
 
 	// 5. Intolerance, Compression, Renegotiation & Fallback SCSV Checks
-	if s.opts.ProbeIntolerance {
+	if s.opts.ProbeIntolerance && !s.opts.FastSurveyMode {
 		s.probeIntoleranceAndFeatures(ctx, dialAddr, sni, report)
 	}
 
@@ -274,6 +284,9 @@ func (s *Scanner) Probe(ctx context.Context, target string) (*model.TLSProbeRepo
 }
 
 func (s *Scanner) dial(ctx context.Context, addr string) (net.Conn, error) {
+	if s.tcpDead {
+		return nil, fmt.Errorf("tcp endpoint unreachable")
+	}
 	if s.opts.InterProbeDelay > 0 {
 		select {
 		case <-ctx.Done():
@@ -283,11 +296,23 @@ func (s *Scanner) dial(ctx context.Context, addr string) (net.Conn, error) {
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, s.opts.ConnectTimeout)
 	defer cancel()
+	var conn net.Conn
+	var err error
 	if s.opts.Dial != nil {
-		return s.opts.Dial(dialCtx, "tcp", addr)
+		conn, err = s.opts.Dial(dialCtx, "tcp", addr)
+	} else {
+		var d net.Dialer
+		conn, err = d.DialContext(dialCtx, "tcp", addr)
 	}
-	var d net.Dialer
-	return d.DialContext(dialCtx, "tcp", addr)
+	if !s.tcpChecked {
+		s.tcpChecked = true
+		if err != nil && ctx.Err() == nil {
+			// Very first TCP SYN failed (connection refused, host/network unreachable, or connect timeout):
+			// fail fast so dead/firewalled endpoints don't waste 30+ dial retries!
+			s.tcpDead = true
+		}
+	}
+	return conn, err
 }
 
 func (s *Scanner) runHello(ctx context.Context, addr string, spec ClientHelloSpec, report *model.TLSProbeReport) (*ServerFlight, error) {
@@ -368,11 +393,15 @@ func (s *Scanner) enumerateTLS13Ciphers(ctx context.Context, addr, sni string, r
 		fl, err := s.runHello(ctx, addr, spec, report)
 		if err != nil || fl == nil || !fl.GotServerHello || fl.EffectiveVersion != model.VersionTLS13 {
 			// If PQC key_share caused middlebox timeout/reset on first try, retry once with classical-only key_share!
-			if len(discovered) == 0 && err != nil {
+			if len(discovered) == 0 && err != nil && !s.tcpDead {
 				classicalGroups := []uint16{iana.GroupX25519, iana.GroupSecp256r1, iana.GroupSecp384r1, iana.GroupSecp521r1, iana.GroupFFDHE2048}
 				spec.SupportedGroups = classicalGroups
 				spec.KeyShares = s.defaultTLS13KeyShares([]uint16{iana.GroupX25519, iana.GroupSecp256r1})
 				fl, err = s.runHello(ctx, addr, spec, report)
+				if err == nil && fl != nil && fl.GotServerHello && fl.EffectiveVersion == model.VersionTLS13 {
+					report.Intolerance.PQKeyShareIntolerant = true
+					report.Intolerance.PQKeyShareFailureReason = "pqc_keyshare_dropped_classical_succeeded"
+				}
 			}
 			if err != nil || fl == nil || !fl.GotServerHello || fl.EffectiveVersion != model.VersionTLS13 {
 				break
@@ -430,6 +459,9 @@ func (s *Scanner) baseLegacySpec(sni string, ver model.ProtocolVersion, ciphers 
 }
 
 func (s *Scanner) enumerateLegacyVersionCiphers(ctx context.Context, addr, sni string, ver model.ProtocolVersion, report *model.TLSProbeReport) (model.ProtocolCipherOrder, map[uint16]*ServerFlight) {
+	if s.opts.FastSurveyMode {
+		return s.enumerateLegacyFastSurvey(ctx, addr, sni, ver, report)
+	}
 	allLegacy := iana.PreTLS13CipherSuiteIDs()
 	// Partition ~350 cipher IDs into compact 60-cipher chunks (< 256 bytes of cipher IDs) so small-buffer
 	// legacy SSLv3/TLS1.0 appliances never reject our ClientHello due to size intolerance.
@@ -437,8 +469,9 @@ func (s *Scanner) enumerateLegacyVersionCiphers(ctx context.Context, addr, sni s
 	flights := make(map[uint16]*ServerFlight)
 	var foundSet []uint16
 	omitExts := false
+	protoRejected := false
 
-	for start := 0; start < len(allLegacy); start += chunkSize {
+	for start := 0; start < len(allLegacy) && !protoRejected && !s.tcpDead; start += chunkSize {
 		end := start + chunkSize
 		if end > len(allLegacy) {
 			end = len(allLegacy)
@@ -455,6 +488,11 @@ func (s *Scanner) enumerateLegacyVersionCiphers(ctx context.Context, addr, sni s
 					fl = flBare
 					err = nil
 				}
+			}
+			if fl != nil && fl.AlertReceived && fl.AlertDescription == 70 && len(foundSet) == 0 {
+				// RFC 5246 §7.2.2 fatal alert `protocol_version (70)`: server explicitly rejects `ver`!
+				protoRejected = true
+				break
 			}
 			if err != nil || fl == nil || !fl.GotServerHello || fl.EffectiveVersion != ver {
 				break
@@ -557,20 +595,40 @@ func (s *Scanner) probeSupportedGroups(ctx context.Context, addr, sni string, re
 			}
 		}
 		if len(tls13Ciphers) > 0 {
-			// Candidate TLS 1.3 groups: PQC hybrid + PQC pure + PQC drafts + classical ECDH + Brainpool TLS 1.3 + FFDHE
 			var candidates []uint16
-			for _, g := range iana.AllGroups() {
-				if g.IsPQC || g.Category == iana.GroupCategoryFFDHE || g.TLS13Only ||
-					g.ID == iana.GroupX25519 || g.ID == iana.GroupX448 ||
-					g.ID == iana.GroupSecp256r1 || g.ID == iana.GroupSecp384r1 || g.ID == iana.GroupSecp521r1 {
-					candidates = append(candidates, g.ID)
+			if s.opts.FastSurveyMode {
+				candidates = []uint16{
+					iana.GroupMLKEM768,
+					iana.GroupMLKEM1024,
+					iana.GroupX25519MLKEM768,
+					iana.GroupSecP256r1MLKEM768,
+					iana.GroupSecP384r1MLKEM1024,
+					iana.GroupX25519Kyber768Draft00,
+					iana.GroupX25519,
+					iana.GroupSecp256r1,
+					iana.GroupSecp384r1,
+					iana.GroupFFDHE2048,
+					iana.GroupFFDHE3072,
+				}
+			} else {
+				// Candidate TLS 1.3 groups: PQC hybrid + PQC pure + PQC drafts + classical ECDH + Brainpool TLS 1.3 + FFDHE
+				for _, g := range iana.AllGroups() {
+					if g.IsPQC || g.Category == iana.GroupCategoryFFDHE || g.TLS13Only ||
+						g.ID == iana.GroupX25519 || g.ID == iana.GroupX448 ||
+						g.ID == iana.GroupSecp256r1 || g.ID == iana.GroupSecp384r1 || g.ID == iana.GroupSecp521r1 {
+						candidates = append(candidates, g.ID)
+					}
 				}
 			}
 
 			var discovered []uint16
 			hrrMap := make(map[uint16]bool)
 			rem := append([]uint16(nil), candidates...)
+			consecutiveFails := 0
 			for len(rem) > 0 {
+				if s.opts.FastSurveyMode && len(discovered) >= 4 {
+					break
+				}
 				// Send empty client_shares in key_share extension during group enumeration!
 				// Why? Under RFC 8446 Section 4.2.8, sending key_share=[] with supported_groups=rem
 				// forces the server to evaluate ALL groups in rem equally (without biasing toward whichever
@@ -607,11 +665,16 @@ func (s *Scanner) probeSupportedGroups(ctx context.Context, addr, sni string, re
 					usedDirectShare = true
 					fl, err = s.runHello(ctx, addr, spec, nil)
 					if err != nil || fl == nil || !fl.GotServerHello || fl.SelectedGroup == 0 {
+						consecutiveFails++
+						if consecutiveFails >= 3 {
+							break
+						}
 						// Eliminate the unresponsive head group and continue checking remaining groups
 						rem = rem[1:]
 						continue
 					}
 				}
+				consecutiveFails = 0
 				chosen := fl.SelectedGroup
 				if !slices.Contains(rem, chosen) {
 					break
@@ -700,8 +763,14 @@ func (s *Scanner) probeSupportedGroups(ctx context.Context, addr, sni string, re
 
 	if ecdheVer != 0 && len(ecdheCiphers) > 0 {
 		remCurves := iana.TLS12EllipticCurveIDs()
+		if s.opts.FastSurveyMode {
+			remCurves = []uint16{iana.GroupX25519, iana.GroupSecp256r1, iana.GroupSecp384r1, iana.GroupSecp521r1, 0x0015}
+		}
 		var foundCurves []uint16
 		for len(remCurves) > 0 {
+			if s.opts.FastSurveyMode && len(foundCurves) >= 3 {
+				break
+			}
 			spec := s.baseLegacySpec(sni, ecdheVer, ecdheCiphers, false)
 			spec.SupportedGroups = remCurves
 			fl, err := s.runHello(ctx, addr, spec, nil)
@@ -965,4 +1034,86 @@ func removeUint16(slice []uint16, target uint16) []uint16 {
 		}
 	}
 	return out
+}
+
+// surveyLegacyCiphers covers all commonly deployed + dangerous legacy SSLv3..TLS 1.2 suites in a single compact list
+// (~64 suites = 128 bytes of cipher IDs, safe even for small-buffer legacy stacks!) so Internet-wide survey mode
+// detects ECDHE/DHE/AEAD/CBC/3DES/RC4/EXPORT/NULL/ANON/Static-RSA without 6x chunk round-trips.
+var surveyLegacyCiphers = []uint16{
+	// Modern ECDHE AEAD (ECDSA & RSA)
+	0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8,
+	// DHE AEAD
+	0x009E, 0x009F, 0xCCAA,
+	// ECDHE CBC (SHA256 / SHA384 / SHA1)
+	0xC023, 0xC027, 0xC024, 0xC028, 0xC009, 0xC013, 0xC00A, 0xC014,
+	// DHE CBC
+	0x0067, 0x006B, 0x0033, 0x0039,
+	// Static RSA AEAD & CBC
+	0x009C, 0x009D, 0x003C, 0x003D, 0x002F, 0x0035,
+	//CCM / Camellia / Aria
+	0xC0AC, 0xC0AD, 0x009C, 0xC072, 0xC076, 0x0041, 0x0084,
+	// 3DES (SWEET32)
+	0xC008, 0xC012, 0x0016, 0x000A,
+	// RC4 (Broken)
+	0xC007, 0xC011, 0x0005, 0x0004,
+	// Single DES / IDEA / RC2 / SEED
+	0x0009, 0x0015, 0x0007, 0x0096,
+	// EXPORT (FREAK / LOGJAM)
+	0x0003, 0x0006, 0x0008, 0x0011, 0x0014, 0x0062, 0x0064,
+	// NULL & ANON (eNULL / aNULL)
+	0x0001, 0x0002, 0x003B, 0xC006, 0xC010, 0x0018, 0x0034, 0x003A, 0x00A6, 0xC018, 0xC019,
+}
+
+func (s *Scanner) enumerateLegacyFastSurvey(ctx context.Context, addr, sni string, ver model.ProtocolVersion, report *model.TLSProbeReport) (model.ProtocolCipherOrder, map[uint16]*ServerFlight) {
+	flights := make(map[uint16]*ServerFlight)
+	var discovered []uint16
+	remaining := append([]uint16(nil), surveyLegacyCiphers...)
+	omitExts := false
+
+	// For TLS 1.2, enumerate up to top 8 suites + server ordering check;
+	// for deprecated TLS 1.1 / TLS 1.0 / SSLv3, 1-2 probes suffice to confirm version + top cipher!
+	maxCiphers := 8
+	if ver < model.VersionTLS12 {
+		maxCiphers = 2
+	}
+
+	for len(remaining) > 0 && len(discovered) < maxCiphers && !s.tcpDead {
+		spec := s.baseLegacySpec(sni, ver, remaining, omitExts)
+		fl, err := s.runHello(ctx, addr, spec, report)
+		if (err != nil || fl == nil || !fl.GotServerHello) && len(discovered) == 0 && !omitExts && ver <= model.VersionTLS10 && !s.tcpDead {
+			if flBare, errBare := s.runHello(ctx, addr, s.baseLegacySpec(sni, ver, remaining, true), report); errBare == nil && flBare != nil && flBare.GotServerHello && flBare.EffectiveVersion == ver {
+				omitExts = true
+				fl = flBare
+				err = nil
+			}
+		}
+		if err != nil || fl == nil || !fl.GotServerHello || fl.EffectiveVersion != ver {
+			break
+		}
+		chosen := fl.CipherSuite
+		if !slices.Contains(remaining, chosen) {
+			break
+		}
+		discovered = append(discovered, chosen)
+		flights[chosen] = fl
+		remaining = removeUint16(remaining, chosen)
+	}
+
+	order := model.ProtocolCipherOrder{Protocol: ver}
+	if len(discovered) == 0 {
+		return order, flights
+	}
+	if ver == model.VersionTLS12 && len(discovered) >= 2 {
+		order.Ordering = s.checkCipherOrdering(ctx, addr, discovered, func(cs []uint16) ClientHelloSpec {
+			return s.baseLegacySpec(sni, ver, cs, omitExts)
+		}, ver)
+	} else {
+		order.Ordering = model.OrderingServer
+	}
+	for _, id := range discovered {
+		info, _ := iana.LookupCipherSuite(id)
+		order.CipherIDs = append(order.CipherIDs, uint32(id))
+		order.CipherNames = append(order.CipherNames, info.DisplayName())
+	}
+	return order, flights
 }

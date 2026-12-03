@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jvehent/netsec-observatory/internal/analyzer"
@@ -24,13 +25,16 @@ import (
 
 // ScanOptions configures the full Tier-1 + Tier-2 + QUIC/HTTP/3 + HTTP + DNS endpoint scanner.
 type ScanOptions struct {
-	ConnectTimeout   time.Duration
-	HandshakeTimeout time.Duration
-	DNSResolvers     []string
-	AllowPrivateIPs  bool
-	IPv4Only         bool
-	IPv6Only         bool
-	ScanAllIPs       bool // By default scans primary IPv4 + primary IPv6; true scans every resolved A/AAAA
+	ScanProfile          string // "exhaustive" (default CLI), "standard" (campaign), "fast" (1M Internet survey)
+	ConnectTimeout       time.Duration
+	HandshakeTimeout     time.Duration
+	QUICTimeout          time.Duration
+	DNSResolvers         []string
+	AllowPrivateIPs      bool
+	IPv4Only             bool
+	IPv6Only             bool
+	ScanAllIPs           bool // By default scans primary IPv4 + primary IPv6; true scans every resolved A/AAAA
+	SingleStackPreferred bool // When true (used in "fast" survey mode), scans primary IPv4 (or IPv6 if v4 absent)
 	DisableQUIC          bool
 	DisableHTTP          bool
 	DisableChainAnalysis bool // Set true on stateless remote Pi agents so WebPKI/trustsim runs centrally on Orchestrator
@@ -129,11 +133,14 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 		DNS:       dnsObs,
 	}
 
+	var chainMu sync.Mutex
 	seenChains := make(map[string]int)
 	registerChain := func(ch model.RawCertChain) {
 		if ch.ChainSHA256 == "" {
 			return
 		}
+		chainMu.Lock()
+		defer chainMu.Unlock()
 		if idx, exists := seenChains[ch.ChainSHA256]; exists {
 			// Enrich existing chain entry if a subsequent probe captured raw wire message / OCSP / SCT bytes!
 			existing := &out.ObservedRawChains[idx]
@@ -152,6 +159,8 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 		out.ObservedRawChains = append(out.ObservedRawChains, ch)
 	}
 
+	isFast := strings.EqualFold(e.opts.ScanProfile, "fast")
+
 	for _, ipStr := range targetIPs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -167,10 +176,11 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 			Port:      port,
 		}
 
-		// 1. Tier-1 Raw Wire-Protocol Probe (SSLv2..TLSv1.3, 361 ciphers, groups/KEMs, sigalgs, intolerance)
+		// 1. Tier-1 Raw Wire-Protocol Probe (SSLv2..TLSv1.3, ciphers, groups/KEMs, sigalgs, intolerance)
 		wireOpts := tlsprobe.DefaultOptions()
 		wireOpts.ConnectTimeout = e.opts.ConnectTimeout
 		wireOpts.HandshakeTimeout = e.opts.HandshakeTimeout
+		wireOpts.FastSurveyMode = isFast
 		wireOpts.SNI = sni
 		if sni == "" {
 			wireOpts.DisableSNI = true
@@ -184,47 +194,81 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 			}
 		}
 
-		// 2. Tier-2 Multi-Persona Full Handshakes (default/PQC, rsa-only, ecdsa-only, no-sni, + ECH if in DNS)
+		// Run Tier-2 Multi-Persona Sweep, HTTP/HSTS/Redirect Probing, and QUIC/HTTP/3 Probing concurrently!
 		if ep.WireProbe == nil || ep.WireProbe.HasTLS {
-			personas := e.runMultiPersonaSweep(ctx, ipStr, port, sni, echConfigList, registerChain)
-			ep.PersonaHandshakes = personas
-		}
+			var laneWG sync.WaitGroup
 
-		// 3. HTTP Port-80 Redirect Audit & HTTPS Port-443 Header / HSTS Collection
-		var altSvcQUICPort int
-		if !e.opts.DisableHTTP && (ep.WireProbe == nil || ep.WireProbe.HasTLS) {
-			httpObs := ProbeHTTP(ctx, HTTPProbeOptions{
-				Hostname:  host,
-				IP:        ipStr,
-				HTTPSPort: port,
-				HTTPPort:  e.opts.HTTPPort,
-				Timeout:   e.opts.HandshakeTimeout,
-				UserAgent: e.opts.UserAgent,
-			})
-			ep.HTTP = httpObs
-			if httpObs != nil && httpObs.H3AdvertisedAltSvc {
-				_, altSvcQUICPort = ParseAltSvcHTTP3(httpObs.AltSvc)
-			}
-		}
+			// Lane A: Tier-2 Multi-Persona Full Handshakes (default/PQC, rsa/ecdsa dual-cert check, no-sni, ECH)
+			laneWG.Add(1)
+			go func() {
+				defer laneWG.Done()
+				ep.PersonaHandshakes = e.runMultiPersonaSweep(ctx, ipStr, port, sni, echConfigList, isFast, registerChain)
+			}()
 
-		// 4. QUIC / HTTP/3 Probe on UDP
-		if !e.opts.DisableQUIC {
-			quicPort := port
-			if altSvcQUICPort > 0 {
-				quicPort = altSvcQUICPort
-			} else if dnsQUICPort > 0 {
-				quicPort = dnsQUICPort
+			// Lane B: HTTP Port-80 Redirect Audit & HTTPS Port-443 Header / HSTS Collection
+			// (+ triggers QUIC on alternate Alt-Svc UDP port if advertised)
+			if !e.opts.DisableHTTP {
+				laneWG.Add(1)
+				go func() {
+					defer laneWG.Done()
+					ep.HTTP = ProbeHTTP(ctx, HTTPProbeOptions{
+						Hostname:  host,
+						IP:        ipStr,
+						HTTPSPort: port,
+						HTTPPort:  e.opts.HTTPPort,
+						Timeout:   e.opts.HandshakeTimeout,
+						UserAgent: e.opts.UserAgent,
+					})
+				}()
 			}
-			quicObs, quicChain := ProbeQUIC(ctx, QUICProbeOptions{
-				Hostname:  host,
-				IP:        ipStr,
-				Port:      quicPort,
-				Timeout:   e.opts.HandshakeTimeout,
-				UserAgent: e.opts.UserAgent,
-			})
-			ep.QUIC = quicObs
-			if quicChain != nil {
-				registerChain(*quicChain)
+
+			// Lane C: QUIC / HTTP/3 Probe on UDP
+			if !e.opts.DisableQUIC {
+				laneWG.Add(1)
+				go func() {
+					defer laneWG.Done()
+					quicPort := port
+					if dnsQUICPort > 0 {
+						quicPort = dnsQUICPort
+					}
+					qTimeout := e.opts.QUICTimeout
+					if qTimeout <= 0 {
+						qTimeout = e.opts.HandshakeTimeout
+						if (isFast || strings.EqualFold(e.opts.ScanProfile, "standard")) && qTimeout > 2200*time.Millisecond && dnsQUICPort == 0 {
+							qTimeout = 2200 * time.Millisecond
+						}
+					}
+					quicObs, quicChain := ProbeQUIC(ctx, QUICProbeOptions{
+						Hostname:  host,
+						IP:        ipStr,
+						Port:      quicPort,
+						Timeout:   qTimeout,
+						UserAgent: e.opts.UserAgent,
+					})
+					ep.QUIC = quicObs
+					if quicChain != nil {
+						registerChain(*quicChain)
+					}
+				}()
+			}
+
+			laneWG.Wait()
+
+			// If HTTP Alt-Svc advertised a custom non-default UDP port for h3 and initial UDP:443 failed, probe that Alt-Svc port!
+			if !e.opts.DisableQUIC && ep.HTTP != nil && ep.HTTP.H3AdvertisedAltSvc && (ep.QUIC == nil || !ep.QUIC.Supported) {
+				if _, altPort := ParseAltSvcHTTP3(ep.HTTP.AltSvc); altPort > 0 && altPort != port && altPort != dnsQUICPort {
+					quicObs, quicChain := ProbeQUIC(ctx, QUICProbeOptions{
+						Hostname:  host,
+						IP:        ipStr,
+						Port:      altPort,
+						Timeout:   e.opts.HandshakeTimeout,
+						UserAgent: e.opts.UserAgent,
+					})
+					ep.QUIC = quicObs
+					if quicChain != nil {
+						registerChain(*quicChain)
+					}
+				}
 			}
 		}
 
@@ -272,6 +316,15 @@ func (e *Engine) selectTargetIPs(dnsObs *model.DNSObservation) []string {
 	if dnsObs == nil {
 		return nil
 	}
+	if (e.opts.SingleStackPreferred || strings.EqualFold(e.opts.ScanProfile, "fast")) && !e.opts.ScanAllIPs && !e.opts.IPv6Only {
+		if len(dnsObs.IPv4) > 0 {
+			return []string{dnsObs.IPv4[0]}
+		}
+		if !e.opts.IPv4Only && len(dnsObs.IPv6) > 0 {
+			return []string{dnsObs.IPv6[0]}
+		}
+		return nil
+	}
 	var ips []string
 	if !e.opts.IPv6Only {
 		if e.opts.ScanAllIPs {
@@ -296,6 +349,7 @@ func (e *Engine) runMultiPersonaSweep(
 	port int,
 	sni string,
 	echConfigList []byte,
+	fastMode bool,
 	registerChain func(model.RawCertChain),
 ) []model.PersonaHandshake {
 	var results []model.PersonaHandshake
@@ -307,60 +361,69 @@ func (e *Engine) runMultiPersonaSweep(
 	}
 	results = append(results, defRes)
 
+	defIsRSA := defRes.LeafSummary != nil && strings.Contains(strings.ToUpper(defRes.LeafSummary.KeyAlgorithm), "RSA")
+	defIsECC := defRes.LeafSummary != nil && (strings.Contains(strings.ToUpper(defRes.LeafSummary.KeyAlgorithm), "ECDSA") || strings.Contains(strings.ToUpper(defRes.LeafSummary.KeyAlgorithm), "ED25519"))
+
 	// Persona 2: RSA-only signature algorithms / ciphers (uncovers secondary RSA fallback cert on dual-cert servers!)
-	rsaRes, rsaChain := e.runSignaturePersona(ctx, ip, port, "rsa-only", sni,
-		[]uint16{
-			iana.SigRSA_PSS_RSAE_SHA256,
-			iana.SigRSA_PSS_RSAE_SHA384,
-			iana.SigRSA_PSS_RSAE_SHA512,
-			iana.SigRSA_PSS_PSS_SHA256,
-			iana.SigRSA_PKCS1_SHA256,
-			iana.SigRSA_PKCS1_SHA384,
-			iana.SigRSA_PKCS1_SHA512,
-			iana.SigRSA_PKCS1_SHA1,
-		},
-		[]uint16{
-			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-			tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
-			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
-			tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
-		},
-	)
-	if rsaChain != nil {
-		registerChain(*rsaChain)
+	// In fastMode, skip if default already returned an RSA certificate!
+	if !fastMode || !defIsRSA {
+		rsaRes, rsaChain := e.runSignaturePersona(ctx, ip, port, "rsa-only", sni,
+			[]uint16{
+				iana.SigRSA_PSS_RSAE_SHA256,
+				iana.SigRSA_PSS_RSAE_SHA384,
+				iana.SigRSA_PSS_RSAE_SHA512,
+				iana.SigRSA_PSS_PSS_SHA256,
+				iana.SigRSA_PKCS1_SHA256,
+				iana.SigRSA_PKCS1_SHA384,
+				iana.SigRSA_PKCS1_SHA512,
+				iana.SigRSA_PKCS1_SHA1,
+			},
+			[]uint16{
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+				tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_RSA_WITH_AES_128_CBC_SHA,
+				tls.TLS_RSA_WITH_AES_256_CBC_SHA,
+				tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+			},
+		)
+		if rsaChain != nil {
+			registerChain(*rsaChain)
+		}
+		results = append(results, rsaRes)
 	}
-	results = append(results, rsaRes)
 
 	// Persona 3: ECDSA/EdDSA-only signature algorithms / ciphers (uncovers ECDSA chain when RSA is primary)
-	ecdsaRes, ecdsaChain := e.runSignaturePersona(ctx, ip, port, "ecdsa-only", sni,
-		[]uint16{
-			iana.SigECDSA_Secp256r1_SHA256,
-			iana.SigECDSA_Secp384r1_SHA384,
-			iana.SigECDSA_Secp521r1_SHA512,
-			iana.SigEd25519,
-			iana.SigECDSA_SHA1,
-		},
-		[]uint16{
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
-		},
-	)
-	if ecdsaChain != nil {
-		registerChain(*ecdsaChain)
+	// In fastMode, skip if default already returned an ECDSA/Ed25519 certificate!
+	if !fastMode || !defIsECC {
+		ecdsaRes, ecdsaChain := e.runSignaturePersona(ctx, ip, port, "ecdsa-only", sni,
+			[]uint16{
+				iana.SigECDSA_Secp256r1_SHA256,
+				iana.SigECDSA_Secp384r1_SHA384,
+				iana.SigECDSA_Secp521r1_SHA512,
+				iana.SigEd25519,
+				iana.SigECDSA_SHA1,
+			},
+			[]uint16{
+				tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+			},
+		)
+		if ecdsaChain != nil {
+			registerChain(*ecdsaChain)
+		}
+		results = append(results, ecdsaRes)
 	}
-	results = append(results, ecdsaRes)
 
-	// Persona 4: No-SNI (discovers default IP catch-all certificate)
-	if sni != "" {
+	// Persona 4: No-SNI (discovers default IP catch-all certificate; skipped in fast survey mode when SNI succeeded)
+	if sni != "" && (!fastMode || !defRes.Succeeded) {
 		noSNIRes, noSNIChain := e.runStdlibOrRawPersona(ctx, ip, port, "no-sni", "", nil, nil)
 		if noSNIChain != nil {
 			registerChain(*noSNIChain)
