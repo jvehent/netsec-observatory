@@ -12,6 +12,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -40,6 +42,8 @@ func DefaultOptions() Options {
 		Port:            443,
 	}
 }
+
+var resolverRRCounter atomic.Uint64
 
 // Prober queries A, AAAA, CNAME, CAA (upward tree walk), HTTPS/SVCB (with ECH decoding), and TLSA records.
 type Prober struct {
@@ -94,8 +98,9 @@ func (p *Prober) Probe(ctx context.Context, host string) (*model.DNSObservation,
 
 	fqdn := dns.Fqdn(cleanHost)
 
-	// 1. A & CNAME
-	if msgA, err := p.query(ctx, fqdn, dns.TypeA); err == nil && msgA != nil {
+	// 1. A & CNAME (checked first so NXDOMAIN domains short-circuit in 1 UDP packet!)
+	msgA, errA := p.query(ctx, fqdn, dns.TypeA)
+	if errA == nil && msgA != nil {
 		for _, rr := range msgA.Answer {
 			switch r := rr.(type) {
 			case *dns.CNAME:
@@ -109,69 +114,122 @@ func (p *Prober) Probe(ctx context.Context, host string) (*model.DNSObservation,
 				}
 			}
 		}
-	} else if err != nil {
-		obs.Errors = append(obs.Errors, fmt.Sprintf("A: %v", err))
+		// If authoritative/recursive response is NXDOMAIN with no CNAME, the domain does not exist
+		if msgA.Rcode == dns.RcodeNameError && len(obs.CNAMEChain) == 0 && len(obs.IPv4) == 0 {
+			return obs, nil
+		}
+	} else if errA != nil {
+		obs.Errors = append(obs.Errors, fmt.Sprintf("A: %v", errA))
 	}
+
+	// Run 2 (AAAA), 3 (CAA walk), 4 (HTTPS/SVCB), and 5 (TLSA) concurrently!
+	var obsMu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(4)
 
 	// 2. AAAA
-	if msgAAAA, err := p.query(ctx, fqdn, dns.TypeAAAA); err == nil && msgAAAA != nil {
-		for _, rr := range msgAAAA.Answer {
-			switch r := rr.(type) {
-			case *dns.CNAME:
-				t := strings.TrimSuffix(r.Target, ".")
-				if !slices.Contains(obs.CNAMEChain, t) {
-					obs.CNAMEChain = append(obs.CNAMEChain, t)
-				}
-			case *dns.AAAA:
-				if addr, ok := netip.AddrFromSlice(r.AAAA.To16()); ok {
-					p.recordIP(obs, addr.Unmap())
-				}
-			}
-		}
-	} else if err != nil {
-		obs.Errors = append(obs.Errors, fmt.Sprintf("AAAA: %v", err))
-	}
-
-	// 3. CAA upward label walk per RFC 8659 Section 3 (check host, then parent labels up to TLD)
-	p.probeCAAWalk(ctx, cleanHost, obs)
-
-	// 4. HTTPS RR (RFC 9460 Type 65: query host directly if port==443, else _<port>._https.<host>)
-	httpsQName := fqdn
-	if p.opts.Port != 443 {
-		httpsQName = dns.Fqdn(fmt.Sprintf("_%d._https.%s", p.opts.Port, cleanHost))
-	}
-	if msgHTTPS, err := p.query(ctx, httpsQName, dns.TypeHTTPS); err == nil && msgHTTPS != nil {
-		for _, rr := range msgHTTPS.Answer {
-			if h, ok := rr.(*dns.HTTPS); ok {
-				rec := parseSVCBParams(&h.SVCB)
-				if rec.ECHConfigPresent {
-					obs.ECHAdvertised = true
-				}
-				for _, alpn := range rec.ALPNs {
-					if alpn == "h3" || strings.HasPrefix(alpn, "h3-") {
-						obs.H3AdvertisedDNS = true
+	go func() {
+		defer wg.Done()
+		if msgAAAA, err := p.query(ctx, fqdn, dns.TypeAAAA); err == nil && msgAAAA != nil {
+			obsMu.Lock()
+			for _, rr := range msgAAAA.Answer {
+				switch r := rr.(type) {
+				case *dns.CNAME:
+					t := strings.TrimSuffix(r.Target, ".")
+					if !slices.Contains(obs.CNAMEChain, t) {
+						obs.CNAMEChain = append(obs.CNAMEChain, t)
+					}
+				case *dns.AAAA:
+					if addr, ok := netip.AddrFromSlice(r.AAAA.To16()); ok {
+						p.recordIP(obs, addr.Unmap())
 					}
 				}
-				obs.HTTPS = append(obs.HTTPS, rec)
+			}
+			obsMu.Unlock()
+		} else if err != nil {
+			obsMu.Lock()
+			obs.Errors = append(obs.Errors, fmt.Sprintf("AAAA: %v", err))
+			obsMu.Unlock()
+		}
+	}()
+
+	// 3. CAA upward label walk per RFC 8659 Section 3
+	go func() {
+		defer wg.Done()
+		caaRecs, matched := p.findCAAWalk(ctx, cleanHost)
+		if len(caaRecs) > 0 {
+			obsMu.Lock()
+			obs.CAA = caaRecs
+			obs.CAAMatchedDomain = matched
+			obsMu.Unlock()
+		}
+	}()
+
+	// 4. HTTPS RR (RFC 9460 Type 65)
+	go func() {
+		defer wg.Done()
+		httpsQName := fqdn
+		if p.opts.Port != 443 {
+			httpsQName = dns.Fqdn(fmt.Sprintf("_%d._https.%s", p.opts.Port, cleanHost))
+		}
+		if msgHTTPS, err := p.query(ctx, httpsQName, dns.TypeHTTPS); err == nil && msgHTTPS != nil {
+			var recs []model.HTTPSRecord
+			echAdv := false
+			h3Adv := false
+			for _, rr := range msgHTTPS.Answer {
+				if h, ok := rr.(*dns.HTTPS); ok {
+					rec := parseSVCBParams(&h.SVCB)
+					if rec.ECHConfigPresent {
+						echAdv = true
+					}
+					for _, alpn := range rec.ALPNs {
+						if alpn == "h3" || strings.HasPrefix(alpn, "h3-") {
+							h3Adv = true
+						}
+					}
+					recs = append(recs, rec)
+				}
+			}
+			if len(recs) > 0 {
+				obsMu.Lock()
+				obs.HTTPS = recs
+				if echAdv {
+					obs.ECHAdvertised = true
+				}
+				if h3Adv {
+					obs.H3AdvertisedDNS = true
+				}
+				obsMu.Unlock()
 			}
 		}
-	}
+	}()
 
 	// 5. TLSA (DANE RFC 6698: _<port>._tcp.<host>)
-	tlsaName := dns.Fqdn(fmt.Sprintf("_%d._tcp.%s", p.opts.Port, cleanHost))
-	if msgTLSA, err := p.query(ctx, tlsaName, dns.TypeTLSA); err == nil && msgTLSA != nil {
-		for _, rr := range msgTLSA.Answer {
-			if t, ok := rr.(*dns.TLSA); ok {
-				obs.TLSA = append(obs.TLSA, model.TLSARecord{
-					PortName:     strings.TrimSuffix(tlsaName, "."),
-					Usage:        t.Usage,
-					Selector:     t.Selector,
-					MatchingType: t.MatchingType,
-					CertAssocHex: strings.ToUpper(t.Certificate),
-				})
+	go func() {
+		defer wg.Done()
+		tlsaName := dns.Fqdn(fmt.Sprintf("_%d._tcp.%s", p.opts.Port, cleanHost))
+		if msgTLSA, err := p.query(ctx, tlsaName, dns.TypeTLSA); err == nil && msgTLSA != nil {
+			var recs []model.TLSARecord
+			for _, rr := range msgTLSA.Answer {
+				if t, ok := rr.(*dns.TLSA); ok {
+					recs = append(recs, model.TLSARecord{
+						PortName:     strings.TrimSuffix(tlsaName, "."),
+						Usage:        t.Usage,
+						Selector:     t.Selector,
+						MatchingType: t.MatchingType,
+						CertAssocHex: strings.ToUpper(t.Certificate),
+					})
+				}
+			}
+			if len(recs) > 0 {
+				obsMu.Lock()
+				obs.TLSA = recs
+				obsMu.Unlock()
 			}
 		}
-	}
+	}()
+
+	wg.Wait()
 
 	if len(obs.IPv4) == 0 && len(obs.IPv6) == 0 && len(obs.FilteredBogonIPs) > 0 {
 		return obs, fmt.Errorf("dnsprobe: all resolved IPs for %s were blocked by private/bogon rebinding filter (%v)", cleanHost, obs.FilteredBogonIPs)
@@ -199,8 +257,7 @@ func (p *Prober) recordIP(obs *model.DNSObservation, addr netip.Addr) {
 	}
 }
 
-func (p *Prober) probeCAAWalk(ctx context.Context, cleanHost string, obs *model.DNSObservation) {
-	// Walk candidate names: first CNAME targets if no direct CAA, then parent labels per RFC 8659
+func (p *Prober) findCAAWalk(ctx context.Context, cleanHost string) ([]model.CAARecord, string) {
 	labels := strings.Split(cleanHost, ".")
 	for i := 0; i < len(labels)-1; i++ {
 		candidate := strings.Join(labels[i:], ".")
@@ -220,11 +277,10 @@ func (p *Prober) probeCAAWalk(ctx context.Context, cleanHost string, obs *model.
 			}
 		}
 		if len(found) > 0 {
-			obs.CAA = found
-			obs.CAAMatchedDomain = candidate
-			return
+			return found, candidate
 		}
 	}
+	return nil, ""
 }
 
 func parseSVCBParams(svcb *dns.SVCB) model.HTTPSRecord {
@@ -318,8 +374,15 @@ func (p *Prober) query(ctx context.Context, fqdn string, qtype uint16) (*dns.Msg
 	req.RecursionDesired = true
 	req.SetEdns0(4096, false)
 
+	n := len(p.resolvers)
+	if n == 0 {
+		return nil, fmt.Errorf("no resolvers configured")
+	}
+	startIdx := int(resolverRRCounter.Add(1) % uint64(n))
+
 	var lastErr error
-	for _, resolver := range p.resolvers {
+	for offset := 0; offset < n; offset++ {
+		resolver := p.resolvers[(startIdx+offset)%n]
 		resp, _, err := p.clientUDP.ExchangeContext(ctx, req, resolver)
 		if err == nil && resp != nil && resp.Truncated {
 			resp, _, err = p.clientTCP.ExchangeContext(ctx, req, resolver)

@@ -33,7 +33,10 @@ jobs:
         run: make vet
 
       - name: Unit & Integration Tests (with Race Detector)
-        run: go test -v -race -coverprofile=coverage.txt ./...
+        run: go test -v -race -short -coverprofile=coverage.txt ./...
+
+      - name: Full 25k SQLite Stress, 3-Pi Failover & 1k Campaign Benchmarks (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 go test -v ./internal/store ./internal/fleet ./internal/webui
 
       - name: Wire & OpenSSL Differential Verification
         run: make test-diff-cipherscan

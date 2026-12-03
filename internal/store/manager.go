@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -535,30 +536,55 @@ func (m *Manager) persistCoalesced(reqs []batchRequest) ([][]int64, error) {
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
 	// Phase 1: Ensure every observation has ChainAnalyses + Milestone 4 AnalysisBundle computed
-	// (CPU-bound work performed BEFORE acquiring any SQLite write transaction!)
-	for _, it := range flat {
-		if it.VantageID == "" {
-			it.VantageID = "local"
+	// in parallel across CPU cores BEFORE acquiring any SQLite write transaction!
+	evalWorkers := runtime.NumCPU()
+	if evalWorkers < 2 {
+		evalWorkers = 2
+	}
+	if len(flat) < evalWorkers {
+		evalWorkers = len(flat)
+	}
+	if evalWorkers > 0 {
+		idxCh := make(chan int, len(flat))
+		for idx := range flat {
+			idxCh <- idx
 		}
-		if it.Port <= 0 {
-			it.Port = 443
+		close(idxCh)
+		var evalWG sync.WaitGroup
+		evalWG.Add(evalWorkers)
+		for w := 0; w < evalWorkers; w++ {
+			go func() {
+				defer evalWG.Done()
+				for idx := range idxCh {
+					it := flat[idx]
+					if it.VantageID == "" {
+						it.VantageID = "local"
+					}
+					if it.Port <= 0 {
+						it.Port = 443
+					}
+					obs := it.Observation
+					if obs == nil {
+						continue
+					}
+					if obs.ScannedAt.IsZero() {
+						obs.ScannedAt = time.Now().UTC()
+					}
+					if len(obs.ObservedRawChains) > 0 && len(obs.ChainAnalyses) == 0 {
+						evalHost := obs.Hostname
+						for _, ch := range obs.ObservedRawChains {
+							aiaCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+							obs.ChainAnalyses = append(obs.ChainAnalyses, m.sim.EvaluateChain(aiaCtx, ch, evalHost))
+							cancel()
+						}
+					}
+					if obs.Analysis == nil {
+						obs.Analysis = analyzer.Evaluate(obs, m.refs)
+					}
+				}
+			}()
 		}
-		obs := it.Observation
-		if obs == nil {
-			continue
-		}
-		if obs.ScannedAt.IsZero() {
-			obs.ScannedAt = time.Now().UTC()
-		}
-		if len(obs.ObservedRawChains) > 0 && len(obs.ChainAnalyses) == 0 {
-			evalHost := obs.Hostname
-			for _, ch := range obs.ObservedRawChains {
-				obs.ChainAnalyses = append(obs.ChainAnalyses, m.sim.EvaluateChain(context.Background(), ch, evalHost))
-			}
-		}
-		if obs.Analysis == nil {
-			obs.Analysis = analyzer.Evaluate(obs, m.refs)
-		}
+		evalWG.Wait()
 	}
 
 	// Phase 2: Persist any new certificates and verbatim raw certificate chains into `pki.db`

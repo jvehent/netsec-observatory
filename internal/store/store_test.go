@@ -306,7 +306,7 @@ func TestConcurrent25kScansVerbatimRawChainsAndFastReplay(t *testing.T) {
 	if replayRes.ReparsedChains != numChains || replayRes.ReplayedScans != totalScans {
 		t.Fatalf("unexpected replay counts: %+v", replayRes)
 	}
-	if replayRes.DurationMs >= 30000 {
-		t.Fatalf("expected offline replay of 25k scans in < 30s (even under -race), took %dms", replayRes.DurationMs)
+	if replayRes.DurationMs >= 10000 {
+		t.Fatalf("expected offline replay of 25k scans in < 10000ms, took %dms", replayRes.DurationMs)
 	}
 }
