@@ -1,0 +1,264 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/jvehent/netsec-observatory/internal/model"
+)
+
+type palette struct {
+	bold   string
+	green  string
+	yellow string
+	red    string
+	cyan   string
+	reset  string
+}
+
+func makePalette(enabled bool) palette {
+	if !enabled {
+		return palette{}
+	}
+	return palette{
+		bold:   "\033[1m",
+		green:  "\033[0;32m",
+		yellow: "\033[0;33m",
+		red:    "\033[0;31m",
+		cyan:   "\033[0;36m",
+		reset:  "\033[0m",
+	}
+}
+
+func renderScanObservation(w io.Writer, obs *model.RawScanObservation, savedChainFiles []string, color bool) {
+	pal := makePalette(color)
+
+	fmt.Fprintf(w, "%sTarget:%s %s (hostname=%s port=%d duration=%dms)\n",
+		pal.bold, pal.reset, obs.Target, obs.Hostname, obs.Port, obs.DurationMs)
+
+	if d := obs.DNS; d != nil {
+		fmt.Fprintf(w, "\n%s--- DNS Security ---%s\n", pal.bold, pal.reset)
+		if len(d.CNAMEChain) > 0 {
+			fmt.Fprintf(w, "CNAME        %s\n", strings.Join(d.CNAMEChain, " -> "))
+		}
+		if len(d.IPv4) > 0 {
+			fmt.Fprintf(w, "A (IPv4)     %s\n", strings.Join(d.IPv4, ", "))
+		}
+		if len(d.IPv6) > 0 {
+			fmt.Fprintf(w, "AAAA (IPv6)  %s\n", strings.Join(d.IPv6, ", "))
+		}
+		if len(d.CAA) > 0 {
+			var tags []string
+			for _, c := range d.CAA {
+				tags = append(tags, fmt.Sprintf("%s=%q (flag=%d)", c.Tag, c.Value, c.Flag))
+			}
+			fmt.Fprintf(w, "CAA (%s)  %s\n", d.CAAMatchedDomain, strings.Join(tags, ", "))
+		} else {
+			fmt.Fprintf(w, "CAA          none\n")
+		}
+		if len(d.HTTPS) > 0 {
+			for _, h := range d.HTTPS {
+				echLabel := "no"
+				if h.ECHConfigPresent {
+					echLabel = pal.green + "yes" + pal.reset
+					if len(h.ECHConfigs) > 0 && h.ECHConfigs[0].PublicName != "" {
+						echLabel += fmt.Sprintf(" (public_name=%s kem=0x%04x)", h.ECHConfigs[0].PublicName, h.ECHConfigs[0].KEMID)
+					}
+				}
+				fmt.Fprintf(w, "HTTPS RR     prio=%d target=%q alpn=[%s] ech=%s\n",
+					h.Priority, h.TargetName, strings.Join(h.ALPNs, ","), echLabel)
+			}
+		}
+		if len(d.TLSA) > 0 {
+			fmt.Fprintf(w, "TLSA (DANE)  %d record(s)\n", len(d.TLSA))
+		}
+	}
+
+	for _, ep := range obs.Endpoints {
+		fmt.Fprintf(w, "\n%s=== Endpoint %s:%d (IPv%d) ===%s\n",
+			pal.cyan, ep.IP, ep.Port, ep.IPVersion, pal.reset)
+
+		if wp := ep.WireProbe; wp != nil {
+			if !wp.HasTLS {
+				fmt.Fprintf(w, "%sNo SSL/TLS listener detected on %s:%d%s\n", pal.red, ep.IP, ep.Port, pal.reset)
+			} else {
+				var vers []string
+				for _, v := range wp.SupportedVersions {
+					if v >= model.VersionTLS12 {
+						vers = append(vers, pal.green+v.String()+pal.reset)
+					} else {
+						vers = append(vers, pal.red+v.String()+pal.reset)
+					}
+				}
+				fmt.Fprintf(w, "Protocols        %s\n", strings.Join(vers, ", "))
+				fmt.Fprintf(w, "Cipher Ordering  %s\n", colorizeOrdering(pal, wp.CipherOrdering))
+				if wp.ALPNSelected != "" {
+					fmt.Fprintf(w, "ALPN Selected    %s\n", wp.ALPNSelected)
+				}
+
+				fmt.Fprintf(w, "\n%s--- Ciphersuites ---%s\n", pal.bold, pal.reset)
+				tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintln(tw, "prio\tciphersuite\tprotocols\tpfs\tgroup/dh\tsigalg")
+				for _, c := range wp.Ciphers {
+					name := c.OpenSSLName
+					if name == "" || c.Protocols[len(c.Protocols)-1] == model.VersionTLS13 {
+						name = c.IANAName
+					}
+					var pNames []string
+					for _, p := range c.Protocols {
+						pNames = append(pNames, p.String())
+					}
+					grp := c.NegotiatedGroup
+					if grp == "" && c.DHE != nil {
+						grp = fmt.Sprintf("dh-%d", c.DHE.PrimeBits)
+						if c.DHE.KnownGroup != "" {
+							grp = c.DHE.KnownGroup
+						}
+					}
+					if grp == "" {
+						grp = "-"
+					}
+					sig := c.ServerSigAlg
+					if sig == "" {
+						sig = "-"
+					}
+					fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n",
+						c.Priority, name, strings.Join(pNames, ","), c.PFSDescription, grp, sig)
+				}
+				_ = tw.Flush()
+
+				if len(wp.SupportedGroups) > 0 {
+					fmt.Fprintf(w, "\n%s--- Key Exchange Groups & Post-Quantum KEMs (ordering=%s) ---%s\n",
+						pal.bold, wp.GroupOrdering, pal.reset)
+					gtw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+					fmt.Fprintln(gtw, "prio\tgroup\tcategory\tproto\thrr")
+					for _, g := range wp.SupportedGroups {
+						label := g.Name
+						switch {
+						case g.IsPQC && g.Category != "pqc_draft":
+							label = pal.green + g.Name + pal.reset
+						case g.Category == "pqc_draft":
+							label = pal.yellow + g.Name + pal.reset
+						}
+						fmt.Fprintf(gtw, "%d\t%s\t%s\t%s\t%v\n",
+							g.Priority, label, g.Category, g.Protocol.String(), g.HelloRetryNeeded)
+					}
+					_ = gtw.Flush()
+				}
+
+				fmt.Fprintf(w, "\n%s--- Protocol Features & Intolerance ---%s\n", pal.bold, pal.reset)
+				fmt.Fprintf(w, "OCSP Stapling: %v | SCT TLS Ext: %v | Secure Renegotiation: %v | Compression: %v\n",
+					wp.OCSPStapling, wp.SCTExtensionPresent, wp.Intolerance.SecureRenegotiation, wp.Intolerance.CompressionSupported)
+				fmt.Fprintf(w, "Fallback SCSV: %v | >512B ClientHello Intolerant: %v | TLS 1.4 Intolerant: %v | PQC KeyShare Intolerant: %v\n",
+					wp.Intolerance.FallbackSCSVSupported,
+					wp.Intolerance.LargeClientHello512Intolerant,
+					wp.Intolerance.VersionIntolerantTLS14,
+					wp.Intolerance.PQKeyShareIntolerant)
+			}
+		}
+
+		if len(ep.PersonaHandshakes) > 0 {
+			fmt.Fprintf(w, "\n%s--- Multi-Persona Handshakes & Certificates ---%s\n", pal.bold, pal.reset)
+			for _, ph := range ep.PersonaHandshakes {
+				if !ph.Succeeded {
+					fmt.Fprintf(w, "[%-10s] skipped/unsupported (%s)\n", ph.Persona, truncateErr(ph.Error))
+					continue
+				}
+				chainShort := ph.ChainSHA256
+				if len(chainShort) > 12 {
+					chainShort = chainShort[:12]
+				}
+				leafDesc := ""
+				if ls := ph.LeafSummary; ls != nil {
+					keyInfo := ls.KeyAlgorithm
+					if ls.KeyBits > 0 {
+						keyInfo = fmt.Sprintf("%s-%d", ls.KeyAlgorithm, ls.KeyBits)
+					}
+					cn := ls.SubjectCN
+					if cn == "" && len(ls.SANs) > 0 {
+						cn = ls.SANs[0]
+					}
+					leafDesc = fmt.Sprintf("cn=%q issuer=%q key=%s sig=%s valid=%dd",
+						cn, ls.IssuerCN, keyInfo, ls.SignatureAlg, ls.ValidityDays)
+				}
+				echNote := ""
+				if ph.Persona == "ech" {
+					echNote = fmt.Sprintf(" ech_accepted=%v", ph.ECHAccepted)
+				}
+				fmt.Fprintf(w, "[%-10s] %s %s group=%s alpn=%q chain=%s (%d certs)%s %s\n",
+					ph.Persona, ph.Version.String(), ph.CipherSuiteName, ph.NegotiatedGroupName,
+					ph.ALPN, chainShort, ph.ChainLength, echNote, leafDesc)
+			}
+		}
+
+		if q := ep.QUIC; q != nil && q.Attempted {
+			fmt.Fprintf(w, "\n%s--- QUIC / HTTP/3 (UDP:%d) ---%s\n", pal.bold, q.Port, pal.reset)
+			if q.Supported {
+				fmt.Fprintf(w, "%sSupported:%s version=%s cipher=%s group=%s alpn=%q http3_status=%d\n",
+					pal.green, pal.reset, q.QUICVersion, q.CipherSuiteName, q.NegotiatedGroupName, q.ALPN, q.HTTP3Status)
+			} else {
+				fmt.Fprintf(w, "Not supported (%s)\n", truncateErr(q.Error))
+			}
+		}
+
+		if h := ep.HTTP; h != nil {
+			fmt.Fprintf(w, "\n%s--- HTTP & HSTS ---%s\n", pal.bold, pal.reset)
+			if h.Port80Attempted {
+				if h.Port80Open {
+					fmt.Fprintf(w, "HTTP:80      open -> redirects_to_https=%v (first_hop_same_host_https=%v, final=%s)\n",
+						h.Port80RedirectsToHTTPS, h.Port80FirstHopSameHostHTTPS, h.Port80FinalURL)
+				} else {
+					fmt.Fprintf(w, "HTTP:80      closed/unreachable\n")
+				}
+			}
+			if h.HTTPSReachable {
+				fmt.Fprintf(w, "HTTPS:%-5d  %s status=%d server=%q alt-svc=%q\n",
+					ep.Port, h.HTTPSProtocol, h.HTTPSStatusCode, h.ServerHeader, h.AltSvc)
+				if h.HSTS.Present {
+					fmt.Fprintf(w, "HSTS         %svalid=%v max-age=%d includeSubDomains=%v preload=%v%s (%q)\n",
+						pal.green, h.HSTS.ValidSyntax, h.HSTS.MaxAge, h.HSTS.IncludeSubDomains, h.HSTS.Preload, pal.reset, h.HSTS.RawHeader)
+				} else {
+					fmt.Fprintf(w, "HSTS         %snot present%s\n", pal.yellow, pal.reset)
+				}
+				if h.HPKP.Present {
+					fmt.Fprintf(w, "HPKP         %spresent (deprecated)%s report_only=%v pins=%d\n",
+						pal.yellow, pal.reset, h.HPKP.ReportOnly, len(h.HPKP.PinsSHA256))
+				}
+			}
+		}
+	}
+
+	fmt.Fprintf(w, "\n%sObserved Verbatim Raw Certificate Chains:%s %d unique chain(s)\n",
+		pal.bold, pal.reset, len(obs.ObservedRawChains))
+	for i, ch := range obs.ObservedRawChains {
+		fmt.Fprintf(w, "  #%d sha256=%s source=%s/%s certs=%d wire_bytes=%d pem_bytes=%d\n",
+			i+1, ch.ChainSHA256, ch.SourceProtocol.String(), ch.Persona,
+			len(ch.CertsDER), len(ch.RawWireCertMsg), len(ch.RawChainPEM))
+	}
+	if len(savedChainFiles) > 0 {
+		fmt.Fprintf(w, "Saved %d raw chain artifact(s) to disk:\n", len(savedChainFiles))
+		for _, f := range savedChainFiles {
+			fmt.Fprintf(w, "  - %s\n", f)
+		}
+	}
+}
+
+func colorizeOrdering(pal palette, ord model.OrderingPreference) string {
+	switch ord {
+	case model.OrderingServer, model.OrderingConditionalChaCha:
+		return pal.green + string(ord) + pal.reset
+	case model.OrderingClient:
+		return pal.yellow + string(ord) + pal.reset
+	default:
+		return string(ord)
+	}
+}
+
+func truncateErr(s string) string {
+	if len(s) > 90 {
+		return s[:87] + "..."
+	}
+	return s
+}

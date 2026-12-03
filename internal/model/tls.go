@@ -90,12 +90,18 @@ func NewRawCertChain(proto ProtocolVersion, persona string, wireMsg []byte, cert
 	pemStr := pemBuf.String()
 
 	hasher := sha256.New()
-	if len(wireMsg) > 0 {
-		hasher.Write(wireMsg)
-	} else {
+	if len(certsDER) > 0 {
+		var lenBuf [4]byte
 		for _, der := range certsDER {
+			lenBuf[0] = byte(len(der) >> 24)
+			lenBuf[1] = byte(len(der) >> 16)
+			lenBuf[2] = byte(len(der) >> 8)
+			lenBuf[3] = byte(len(der))
+			hasher.Write(lenBuf[:])
 			hasher.Write(der)
 		}
+	} else {
+		hasher.Write(wireMsg)
 	}
 	sum := hex.EncodeToString(hasher.Sum(nil))
 
