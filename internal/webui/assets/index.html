@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>NetSec Observatory — TLS, PQC & WebPKI Dashboard</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #131b33;
+    --border: #243056;
+    --text: #e6ecff;
+    --muted: #93a3cc;
+    --accent: #4fd1c5;
+    --green: #48bb78;
+    --yellow: #ecc94b;
+    --red: #f56565;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; padding: 14px 24px; background: #0e152b; border-bottom: 1px solid var(--border); gap: 12px; }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.4px; }
+  header h1 span { color: var(--accent); }
+  .nav-tabs { display: flex; gap: 8px; }
+  button, .btn { background: #1c2748; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 14px; cursor: pointer; font-size: 13px; text-decoration: none; }
+  button.active, button:hover, .btn:hover { border-color: var(--accent); color: var(--accent); }
+  main { max-width: 1380px; margin: 0 auto; padding: 20px 24px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .stat-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; }
+  .stat-val { font-size: 26px; font-weight: 700; margin-top: 6px; }
+  h2 { font-size: 15px; margin: 0 0 12px 0; color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  tr.clickable:hover { background: rgba(79, 209, 197, 0.08); cursor: pointer; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .b-ok { background: rgba(72,187,120,0.18); color: var(--green); }
+  .b-warn { background: rgba(236,201,75,0.18); color: var(--yellow); }
+  .b-bad { background: rgba(245,101,101,0.18); color: var(--red); }
+  .search-bar { display: flex; gap: 8px; margin-bottom: 14px; }
+  input[type="text"] { flex: 1; background: #0d1428; border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; color: var(--text); font-size: 14px; }
+  pre { background: #090d1a; border: 1px solid var(--border); border-radius: 6px; padding: 12px; overflow-x: auto; font-size: 12px; color: #c9d6ff; }
+  .hidden { display: none; }
+  .progress { width: 100%; height: 8px; background: #090d1a; border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .progress > div { height: 100%; background: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>NetSec Observatory</span> · TLS, Post-Quantum &amp; WebPKI Platform</h1>
+  <div class="nav-tabs">
+    <button id="tab-dash" class="active" onclick="showView('dash')">Fleet &amp; Overview</button>
+    <button id="tab-scans" onclick="showView('scans')">Domain Scan Inspector</button>
+    <button id="tab-cert" onclick="showView('cert')">Certsplainer 2.0</button>
+  </div>
+</header>
+
+<main>
+  <!-- VIEW 1: DASHBOARD & FLEET -->
+  <section id="view-dash">
+    <div class="grid" id="kpi-grid"></div>
+    <div class="grid" style="grid-template-columns: 1.5fr 1fr;">
+      <div class="card">
+        <h2>Active &amp; Recent Scan Campaigns</h2>
+        <div id="campaigns-box">Loading...</div>
+      </div>
+      <div class="card">
+        <h2>Scanner Fleet (Tailscale / Local Agents)</h2>
+        <div id="agents-box">Loading...</div>
+      </div>
+    </div>
+    <div class="grid" style="grid-template-columns: 1fr 1fr;">
+      <div class="card">
+        <h2>Post-Quantum Readiness (`PP-26-4956`)</h2>
+        <div id="pqc-box"></div>
+      </div>
+      <div class="card">
+        <h2>Security Grade Distribution</h2>
+        <div id="grades-box"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 2: DOMAIN SCAN INSPECTOR -->
+  <section id="view-scans" class="hidden">
+    <div class="card" style="margin-bottom:16px;">
+      <h2>Search Scanned Endpoints</h2>
+      <div class="search-bar">
+        <input type="text" id="domain-q" placeholder="Filter by domain (e.g. vehent.org, cloudflare.com)..." onkeydown="if(event.key==='Enter')loadScans()"/>
+        <button onclick="loadScans()">Search</button>
+      </div>
+      <div id="scans-table-box"></div>
+    </div>
+    <div class="card hidden" id="scan-detail-card">
+      <div id="scan-detail-body"></div>
+    </div>
+  </section>
+
+  <!-- VIEW 3: CERTSPLAINER 2.0 -->
+  <section id="view-cert" class="hidden">
+    <div class="card">
+      <h2>Certsplainer 2.0 — X.509, PQC/MTC, ZLint, SCT &amp; Trust Graph Inspector</h2>
+      <div class="search-bar">
+        <input type="text" id="cert-sha" placeholder="Enter Certificate SHA-256 fingerprint (full or prefix)..." onkeydown="if(event.key==='Enter')loadCert()"/>
+        <button onclick="loadCert()">Inspect Certificate</button>
+      </div>
+      <div id="cert-body">Select a certificate from any scan or paste its SHA-256 fingerprint above.</div>
+    </div>
+  </section>
+</main>
+
+<script>
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function showView(name) {
+  for (const v of ['dash','scans','cert']) {
+    document.getElementById('view-' + v).classList.toggle('hidden', v !== name);
+    document.getElementById('tab-' + v).classList.toggle('active', v === name);
+  }
+  if (name === 'dash') loadOverview();
+  if (name === 'scans') loadScans();
+}
+
+function gradeBadge(g) {
+  const cls = (g === 'A+' || g === 'A') ? 'b-ok' : (g === 'B' || g === 'C') ? 'b-warn' : 'b-bad';
+  return `<span class="badge ${cls}">${esc(g || '-')}</span>`;
+}
+
+async function loadOverview() {
+  const res = await fetch('/ui/api/overview');
+  const d = await res.json();
+  const r0 = (d.totals && d.totals.rows && d.totals.rows[0]) || ['0','0','0','0','0','0'];
+  const kpis = [
+    ['Total Scans', r0[0]],
+    ['TLS Endpoints', r0[1]],
+    ['TLS 1.3 Enabled', r0[2]],
+    ['PQC ML-KEM Ready', r0[3]],
+    ['QUIC / HTTP/3', r0[4]],
+    ['Unique Raw Chains', d.unique_chains || 0]
+  ];
+  document.getElementById('kpi-grid').innerHTML = kpis.map(([k,v]) =>
+    `<div class="card"><div class="stat-label">${esc(k)}</div><div class="stat-val">${esc(v)}</div></div>`
+  ).join('');
+
+  const camps = d.campaigns || [];
+  document.getElementById('campaigns-box').innerHTML = camps.length === 0 ? 'No campaigns created yet.' :
+    `<table><thead><tr><th>ID</th><th>Name</th><th>Status</th><th>Profile</th><th>Progress</th></tr></thead><tbody>` +
+    camps.map(c => {
+      const done = c.completed_count + c.failed_count;
+      const pct = c.total_targets > 0 ? ((100 * done) / c.total_targets).toFixed(1) : '0.0';
+      return `<tr><td>#${c.id}</td><td>${esc(c.name)}</td><td>${esc(c.status)}</td><td>${esc(c.scan_profile)}</td>` +
+             `<td>${done}/${c.total_targets} (${pct}%)<div class="progress"><div style="width:${pct}%"></div></div></td></tr>`;
+    }).join('') + `</tbody></table>`;
+
+  const agents = d.agents || [];
+  document.getElementById('agents-box').innerHTML = agents.length === 0 ? 'No active agents registered.' :
+    `<table><thead><tr><th>Agent</th><th>IP</th><th>Workers</th><th>Done</th><th>Last Heartbeat</th></tr></thead><tbody>` +
+    agents.map(a => `<tr><td>${esc(a.agent_id)}</td><td>${esc(a.tailscale_ip)}</td><td>${a.workers}</td><td>${a.completed_jobs || 0}</td><td>${esc(a.last_heartbeat)}</td></tr>`).join('') +
+    `</tbody></table>`;
+
+  const pqcRows = (d.pqc_breakdown && d.pqc_breakdown.rows) || [];
+  document.getElementById('pqc-box').innerHTML = `<table><thead><tr><th>KEX Classification</th><th>Hosts</th></tr></thead><tbody>` +
+    pqcRows.map(r => `<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td></tr>`).join('') + `</tbody></table>`;
+
+  const gradeRows = (d.grades && d.grades.rows) || [];
+  document.getElementById('grades-box').innerHTML = `<table><thead><tr><th>Grade</th><th>Hosts</th></tr></thead><tbody>` +
+    gradeRows.map(r => `<tr><td>${gradeBadge(r[0])}</td><td>${esc(r[1])}</td></tr>`).join('') + `</tbody></table>`;
+}
+
+async function loadScans() {
+  const q = document.getElementById('domain-q').value;
+  const res = await fetch('/ui/api/scans?limit=50&q=' + encodeURIComponent(q));
+  const tbl = await res.json();
+  const rows = tbl.rows || [];
+  document.getElementById('scans-table-box').innerHTML = rows.length === 0 ? 'No matching scans.' :
+    `<table><thead><tr><th>ID</th><th>Domain</th><th>Rank</th><th>Grade</th><th>Version</th><th>Group/KEM</th><th>PQC Status</th><th>QUIC</th><th>Chrome / Firefox</th></tr></thead><tbody>` +
+    rows.map(r => `<tr class="clickable" onclick="openScan(${r[0]})">
+      <td>#${esc(r[0])}</td><td><strong>${esc(r[3])}</strong><br/><small style="color:var(--muted)">${esc(r[4])} (${esc(r[2])})</small></td>
+      <td>${r[5] !== '0' ? esc(r[5]) : '-'}</td><td>${gradeBadge(r[6])}</td>
+      <td>${esc(r[7])}</td><td>${esc(r[9])}</td><td>${esc(r[10])}</td>
+      <td>${r[11] === '1' ? 'h3' : '-'}</td><td>${esc(r[12])} / ${esc(r[13])}</td>
+    </tr>`).join('') + `</tbody></table>`;
+}
+
+async function openScan(id) {
+  const res = await fetch('/ui/api/scan/' + id);
+  const d = await res.json();
+  const card = document.getElementById('scan-detail-card');
+  card.classList.remove('hidden');
+  const obs = d.observation;
+  if (!obs) {
+    document.getElementById('scan-detail-body').innerHTML = `<h2>Scan #${id}: ${esc(d.domain)}</h2><p>Scan error: ${esc(d.scan_error)}</p>`;
+    return;
+  }
+  const chains = obs.observed_raw_chains || [];
+  const cas = obs.chain_analyses || [];
+  const an = obs.analysis || {};
+  let html = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+    <h2>Scan #${id} — ${esc(d.domain)} ${an.overall_grade ? gradeBadge(an.overall_grade) : ''}</h2>
+    <div>${chains.map((c,i) => `<a class="btn" href="/ui/api/chain/${esc(c.chain_sha256)}.pem">Download Raw Chain #${i+1} (.pem)</a>`).join(' ')}</div>
+  </div>`;
+
+  if (an.pqc) {
+    html += `<p><strong>PQC Status:</strong> ${esc(an.pqc.kex_status)} (PP-26-4956=${an.pqc.pp_26_4956_compliant}, score=${an.pqc.score}/100) · <strong>Mozilla TLS:</strong> ${esc(an.mozilla?.achieved_level || '-')} · <strong>HSTS:</strong> ${esc(an.http_dns?.hsts_status || '-')}</p>`;
+  }
+  if (cas.length > 0 && cas[0].certificates && cas[0].certificates.length > 0) {
+    const leaf = cas[0].certificates[0];
+    html += `<p><strong>Primary Leaf Cert:</strong> ${esc(leaf.subject_dn)} (Issuer: ${esc(leaf.issuer_dn)}, ${leaf.validity_days}d)
+      <button onclick="inspectCert('${esc(leaf.sha256_fingerprint)}')">Open in Certsplainer 2.0</button></p>`;
+  }
+  if (an.findings && an.findings.length > 0) {
+    html += `<table><thead><tr><th>Severity</th><th>Code</th><th>Finding</th><th>Remediation</th></tr></thead><tbody>` +
+      an.findings.map(f => `<tr><td>${esc(f.severity)}</td><td><code>${esc(f.code)}</code></td><td>${esc(f.title)}</td><td>${esc(f.remediation || '')}</td></tr>`).join('') +
+      `</tbody></table>`;
+  }
+  html += `<h2 style="margin-top:16px;">Verbatim Observation JSON</h2><pre>${esc(JSON.stringify(obs, null, 2))}</pre>`;
+  document.getElementById('scan-detail-body').innerHTML = html;
+  card.scrollIntoView({behavior: 'smooth'});
+}
+
+function inspectCert(sha) {
+  document.getElementById('cert-sha').value = sha;
+  showView('cert');
+  loadCert();
+}
+
+async function loadCert() {
+  const sha = document.getElementById('cert-sha').value.trim();
+  if (!sha) return;
+  const res = await fetch('/ui/api/cert/' + encodeURIComponent(sha));
+  if (!res.ok) {
+    document.getElementById('cert-body').innerHTML = `<p style="color:var(--red)">Certificate not found in pki.db.</p>`;
+    return;
+  }
+  const d = await res.json();
+  const c = d.certificate || {};
+  const scts = c.embedded_scts || [];
+  const paths = d.trust_paths || [];
+  let html = `<h3>${esc(c.subject_dn || d.sha256)}</h3>
+    <p><strong>SHA-256:</strong> <code>${esc(d.sha256)}</code><br/>
+       <strong>Issuer:</strong> ${esc(c.issuer_dn)}<br/>
+       <strong>Key / Signature:</strong> ${esc(c.key_algorithm)} (${c.key_bits || 0} bits ${esc(c.curve_or_param || '')}) / ${esc(c.signature_algorithm)} · <strong>pin-sha256:</strong> <code>${esc(c.pin_sha256)}</code><br/>
+       <strong>Validity:</strong> ${esc(c.not_before)} → ${esc(c.not_after)} (${c.validity_days} days, SC-081 ≤200d check)<br/>
+       <strong>SANs (${(c.san_dns_names||[]).length}):</strong> ${esc((c.san_dns_names||[]).slice(0,25).join(', '))}</p>`;
+
+  if (paths.length > 0) {
+    html += `<h2>CA Trust Graph Paths (pki.db)</h2><table><thead><tr><th>Depth</th><th>Child</th><th>Issuer CA</th></tr></thead><tbody>` +
+      paths.map(p => `<tr><td>${p.depth}</td><td>${esc(p.child_cn)}</td><td><a href="#" style="color:var(--accent)" onclick="inspectCert('${esc(p.parent_sha256)}');return false;">${esc(p.parent_cn)} (${esc(p.parent_org)})</a></td></tr>`).join('') +
+      `</tbody></table>`;
+  }
+  if (scts.length > 0) {
+    html += `<h2 style="margin-top:16px;">Embedded Signed Certificate Timestamps (${scts.length})</h2><table><thead><tr><th>Signature</th><th>Log</th><th>Operator</th><th>State</th><th>Timestamp</th></tr></thead><tbody>` +
+      scts.map(s => `<tr><td>${s.signature_valid ? '✓ VALID' : '✗ INVALID'}</td><td>${esc(s.log_description)}</td><td>${esc(s.log_operator)}</td><td>${esc(s.log_status)}</td><td>${esc(s.timestamp)}</td></tr>`).join('') +
+      `</tbody></table>`;
+  }
+  html += `<h2 style="margin-top:16px;">Verbatim X.509 PEM</h2><pre>${esc(d.pem)}</pre>`;
+  document.getElementById('cert-body').innerHTML = html;
+}
+
+loadOverview();
+</script>
+</body>
+</html>

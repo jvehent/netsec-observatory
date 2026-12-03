@@ -15,6 +15,7 @@ import (
 
 	"github.com/jvehent/netsec-observatory/internal/fleet"
 	"github.com/jvehent/netsec-observatory/internal/store"
+	"github.com/jvehent/netsec-observatory/internal/webui"
 )
 
 func main() {
@@ -132,6 +133,7 @@ func run(args []string) int {
 		AllowAnyAgentIP: allowAnyIP,
 		ExtraAgentCIDRs: extraCIDRs,
 		LeaseDuration:   leaseDur,
+		UIHandler:       webui.NewHandler(mgr),
 	})
 
 	httpSrv := &http.Server{

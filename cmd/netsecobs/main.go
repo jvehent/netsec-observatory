@@ -36,7 +36,7 @@ func run(args []string) int {
 		printRootUsage(os.Stdout)
 		return 0
 	case "version", "--version":
-		fmt.Println("netsecobs v0.5.0 (Milestone 5)")
+		fmt.Println("netsecobs v1.0.0")
 		return 0
 	case "scan":
 		return runScanCmd(args[1:])
@@ -46,6 +46,18 @@ func run(args []string) int {
 		return runSyncRefsCmd(args[1:])
 	case "replay":
 		return runReplayCmd(args[1:])
+	case "campaign":
+		return runCampaignCmd(args[1:])
+	case "chains":
+		return runChainsCmd(args[1:])
+	case "paths":
+		return runPathsCmd(args[1:])
+	case "issuereecount":
+		return runIssuerEECountCmd(args[1:])
+	case "query":
+		return runQueryCmd(args[1:])
+	case "report":
+		return runReportCmd(args[1:])
 	default:
 		// Support convenient shorthand `netsecobs example.com` or `netsecobs -j example.com`
 		return runScanCmd(args)
@@ -56,14 +68,27 @@ func printRootUsage(w *os.File) {
 	fmt.Fprintf(w, `Usage:
   netsecobs scan [flags] <host[:port]>
   netsecobs cert [flags] <pem-file>
+  netsecobs campaign <create|list|status|pause|resume> [flags]
+  netsecobs chains <get|export> [flags] <target>
+  netsecobs paths [flags] <cert-sha256>
+  netsecobs issuereecount [flags] [ca-sha256]
+  netsecobs query [flags] "<sql>"
+  netsecobs report [flags] [summary|pqc|protocols|ciphers|cas|trust-divergences|sc081|hsts]
+  netsecobs replay [flags]
   netsecobs sync-refs [flags]
   netsecobs [flags] <host[:port]>
 
 Subcommands:
-  scan        Perform a full DNS + SSLv2..TLSv1.3 + PQC + QUIC/H3 + HTTP/HSTS + Chrome/Firefox WebPKI scan
-  cert        Offline X.509/MTC parser, zlint, SCT verifier, and Chrome/Firefox simulator over a PEM file
-  replay      Offline re-parse stored raw certificate chains and re-run analyzers over SQLite shards
-  sync-refs   Download fresh Chrome Root Store, Mozilla NSS, Chrome CT log_list, OneCRL, and CCADB feeds
+  scan           Perform a full DNS + SSLv2..TLSv1.3 + PQC + QUIC/H3 + HTTP/HSTS + Chrome/Firefox WebPKI scan
+  cert           Offline X.509/MTC parser, zlint, SCT verifier, and Chrome/Firefox simulator over a PEM file
+  campaign       Create, inspect, pause, or resume domain scan campaigns
+  chains         Fetch or bulk-export verbatim raw PEM/wire certificate chains (.pem / .tar.zst)
+  paths          Trace CA trust paths upward in pki.db from any certificate SHA-256
+  issuereecount  Count distinct subscriber certificates anchored under each CA in pki.db
+  query          Execute SQL across scans_YYYY_MM.db with pki.db and state.db auto-attached
+  report         Generate Markdown, CSV, or JSON research reports (summary, pqc, protocols, cas, sc081, ...)
+  replay         Offline re-parse stored raw certificate chains and re-run analyzers over SQLite shards
+  sync-refs      Download fresh Chrome Root Store, Mozilla NSS, Chrome CT log_list, OneCRL, and CCADB feeds
   version     Print version information
   help        Show this help text
 
@@ -89,6 +114,7 @@ func runScanCmd(args []string) int {
 		saveChains    string
 		refsDir       string
 		assertProfile string
+		scanProfile   string
 		noColor       bool
 	)
 
@@ -108,6 +134,7 @@ func runScanCmd(args []string) int {
 	fs.StringVar(&saveChains, "save-chains", "", "Directory where verbatim raw certificate chains (.pem, .wire.bin, .ocsp.der) are written")
 	fs.StringVar(&refsDir, "refs-dir", "", "Optional directory of synced WebPKI reference feeds (defaults to embedded snapshot)")
 	fs.StringVar(&assertProfile, "assert", "", "Assert security policy profile (modern|intermediate|old|pqc-hybrid|cnsa2|trusted); exits 2 on violation")
+	fs.StringVar(&scanProfile, "profile", "exhaustive", "Scan depth profile (exhaustive | standard | fast)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI terminal colors")
 
 	reordered := reorderFlagsFirst(args, map[string]bool{
@@ -117,6 +144,7 @@ func runScanCmd(args []string) int {
 		"-save-chains": true, "--save-chains": true,
 		"-refs-dir": true, "--refs-dir": true,
 		"-assert": true, "--assert": true,
+		"-profile": true, "--profile": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		if err == flag.ErrHelp {
@@ -142,6 +170,7 @@ func runScanCmd(args []string) int {
 
 	target := fs.Arg(0)
 	opts := tlshandshake.DefaultScanOptions()
+	opts.ScanProfile = scanProfile
 	opts.ConnectTimeout = timeout
 	opts.HandshakeTimeout = timeout
 	opts.IPv4Only = ipv4Only
