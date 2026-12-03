@@ -79,25 +79,40 @@ func (s *Simulator) EvaluateChain(ctx context.Context, rawChain model.RawCertCha
 		Persona:           rawChain.Persona,
 	}
 
-	if len(rawChain.CertsDER) == 0 {
+	certsDER := rawChain.CertsDER
+	if len(certsDER) == 0 && rawChain.RawChainPEM != "" {
+		rest := []byte(rawChain.RawChainPEM)
+		for {
+			var blk *pem.Block
+			blk, rest = pem.Decode(rest)
+			if blk == nil {
+				break
+			}
+			if blk.Type == "CERTIFICATE" {
+				certsDER = append(certsDER, blk.Bytes)
+			}
+		}
+	}
+
+	if len(certsDER) == 0 {
 		analysis.Chrome = model.BrowserTrustVerdict{Browser: "chrome", Status: model.TrustStatusUntrustedIncompleteChain, Reasons: []string{"empty certificate chain"}}
 		analysis.Firefox = model.BrowserTrustVerdict{Browser: "firefox", Status: model.TrustStatusUntrustedIncompleteChain, Reasons: []string{"empty certificate chain"}}
 		return analysis
 	}
 
 	// 1. Parse all certificates in wire order (+ zlint)
-	parsedCerts := make([]model.ParsedCertificate, len(rawChain.CertsDER))
-	for i, der := range rawChain.CertsDER {
+	parsedCerts := make([]model.ParsedCertificate, len(certsDER))
+	for i, der := range certsDER {
 		parsedCerts[i] = webpki.ParseCertificatePermissive(der, i, s.opts.RunZLint)
 	}
 
 	// 2. Stapled OCSP assessment
-	ocspAss, ocspSCTBytes := webpki.AssessOCSPStaple(rawChain.RawOCSPStaple, rawChain.CertsDER, evalTime)
+	ocspAss, ocspSCTBytes := webpki.AssessOCSPStaple(rawChain.RawOCSPStaple, certsDER, evalTime)
 	analysis.OCSPStaple = ocspAss
 
 	// 3. 3-Channel SCT extraction & signature verification
 	embeddedSCTs, allSCTs := webpki.ExtractAndVerifyChainSCTs(
-		rawChain.CertsDER,
+		certsDER,
 		rawChain.RawSCTExtension,
 		ocspSCTBytes,
 		s.opts.Refs,
@@ -106,11 +121,11 @@ func (s *Simulator) EvaluateChain(ctx context.Context, rawChain model.RawCertCha
 	parsedCerts[0].EmbeddedSCTs = embeddedSCTs
 	analysis.AllSCTs = allSCTs
 	analysis.Certificates = parsedCerts
-	analysis.WireOrderAnomalies = webpki.InspectWireChainAnomalies(parsedCerts, rawChain.CertsDER, s.opts.Refs)
+	analysis.WireOrderAnomalies = webpki.InspectWireChainAnomalies(parsedCerts, certsDER, s.opts.Refs)
 
 	// 4. Simulate Google Chrome & Mozilla Firefox
-	analysis.Chrome = s.simulateBrowser(ctx, "chrome", rawChain.CertsDER, parsedCerts, allSCTs, ocspAss, cleanHost, evalTime)
-	analysis.Firefox = s.simulateBrowser(ctx, "firefox", rawChain.CertsDER, parsedCerts, allSCTs, ocspAss, cleanHost, evalTime)
+	analysis.Chrome = s.simulateBrowser(ctx, "chrome", certsDER, parsedCerts, allSCTs, ocspAss, cleanHost, evalTime)
+	analysis.Firefox = s.simulateBrowser(ctx, "firefox", certsDER, parsedCerts, allSCTs, ocspAss, cleanHost, evalTime)
 
 	return analysis
 }
