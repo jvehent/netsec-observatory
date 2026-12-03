@@ -16,6 +16,7 @@ import (
 	"github.com/jvehent/netsec-observatory/internal/analyzer"
 	"github.com/jvehent/netsec-observatory/internal/model"
 	"github.com/jvehent/netsec-observatory/internal/refsync"
+	"github.com/jvehent/netsec-observatory/internal/store"
 	"github.com/jvehent/netsec-observatory/internal/tlshandshake"
 	"github.com/jvehent/netsec-observatory/internal/trustsim"
 )
@@ -35,7 +36,7 @@ func run(args []string) int {
 		printRootUsage(os.Stdout)
 		return 0
 	case "version", "--version":
-		fmt.Println("netsecobs v0.4.0 (Milestone 4)")
+		fmt.Println("netsecobs v0.5.0 (Milestone 5)")
 		return 0
 	case "scan":
 		return runScanCmd(args[1:])
@@ -43,6 +44,8 @@ func run(args []string) int {
 		return runCertCmd(args[1:])
 	case "sync-refs":
 		return runSyncRefsCmd(args[1:])
+	case "replay":
+		return runReplayCmd(args[1:])
 	default:
 		// Support convenient shorthand `netsecobs example.com` or `netsecobs -j example.com`
 		return runScanCmd(args)
@@ -59,6 +62,7 @@ func printRootUsage(w *os.File) {
 Subcommands:
   scan        Perform a full DNS + SSLv2..TLSv1.3 + PQC + QUIC/H3 + HTTP/HSTS + Chrome/Firefox WebPKI scan
   cert        Offline X.509/MTC parser, zlint, SCT verifier, and Chrome/Firefox simulator over a PEM file
+  replay      Offline re-parse stored raw certificate chains and re-run analyzers over SQLite shards
   sync-refs   Download fresh Chrome Root Store, Mozilla NSS, Chrome CT log_list, OneCRL, and CCADB feeds
   version     Print version information
   help        Show this help text
@@ -356,6 +360,82 @@ func runSyncRefsCmd(args []string) int {
 	fmt.Printf("  Chrome v3 CT Logs         : %d\n", res.CTLogsCount)
 	fmt.Printf("  Mozilla OneCRL entries    : %d\n", res.OneCRLCount)
 	fmt.Printf("  CCADB Interm Subjects     : %d\n", res.CCADBIntermSubjects)
+	return 0
+}
+
+func runReplayCmd(args []string) int {
+	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	var (
+		dataDir       string
+		refsDir       string
+		reparseChains bool
+		runZLint      bool
+		sinceStr      string
+		shardKey      string
+		jsonOut       bool
+	)
+	fs.StringVar(&dataDir, "data-dir", "./data", "Data directory containing state.db, pki.db, and scans_YYYY_MM.db")
+	fs.StringVar(&refsDir, "refs-dir", "", "Optional directory of synced WebPKI reference feeds")
+	fs.BoolVar(&reparseChains, "reparse-chains", false, "Re-parse verbatim raw_chain_pem / raw_wire_cert_msg in pki.db before re-evaluating scans")
+	fs.BoolVar(&runZLint, "zlint", false, "Re-run zlint over leaf certificates during --reparse-chains")
+	fs.StringVar(&sinceStr, "since", "", "Optional RFC3339 or YYYY-MM-DD lower bound on scanned_at")
+	fs.StringVar(&shardKey, "shard", "", "Optional single monthly shard key (e.g. 2026_12)")
+	fs.BoolVar(&jsonOut, "json", false, "Output replay summary as JSON")
+
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	var since time.Time
+	if sinceStr != "" {
+		if t, err := time.Parse(time.RFC3339, sinceStr); err == nil {
+			since = t
+		} else if t2, err2 := time.Parse("2006-01-02", sinceStr); err2 == nil {
+			since = t2
+		} else {
+			fmt.Fprintf(os.Stderr, "invalid --since %q (expected YYYY-MM-DD or RFC3339)\n", sinceStr)
+			return 2
+		}
+	}
+
+	mgr, err := store.Open(store.Options{
+		DataDir:         dataDir,
+		RefsDir:         refsDir,
+		EnableChromeAIA: false,
+		RunZLint:        runZLint,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open store: %v\n", err)
+		return 1
+	}
+	defer func() { _ = mgr.Close() }()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := mgr.Replay(ctx, store.ReplayOptions{
+		ReparseChains: reparseChains,
+		RunZLint:      runZLint,
+		Since:         since,
+		ShardKey:      shardKey,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "replay failed: %v\n", err)
+		return 1
+	}
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		return 0
+	}
+	fmt.Printf("Offline replay completed in %dms (%.0f scans/sec): reparsed_chains=%d replayed_scans=%d\n",
+		res.DurationMs, res.ScansPerSec, res.ReparsedChains, res.ReplayedScans)
 	return 0
 }
 
