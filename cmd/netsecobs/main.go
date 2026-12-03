@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"os"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	"github.com/jvehent/netsec-observatory/internal/model"
+	"github.com/jvehent/netsec-observatory/internal/refsync"
 	"github.com/jvehent/netsec-observatory/internal/tlshandshake"
+	"github.com/jvehent/netsec-observatory/internal/trustsim"
 )
 
 func main() {
@@ -31,13 +34,16 @@ func run(args []string) int {
 		printRootUsage(os.Stdout)
 		return 0
 	case "version", "--version":
-		fmt.Println("netsecobs v0.2.0 (Milestone 2)")
+		fmt.Println("netsecobs v0.3.0 (Milestone 3)")
 		return 0
 	case "scan":
 		return runScanCmd(args[1:])
+	case "cert":
+		return runCertCmd(args[1:])
+	case "sync-refs":
+		return runSyncRefsCmd(args[1:])
 	default:
 		// Support convenient shorthand `netsecobs example.com` or `netsecobs -j example.com`
-		// just like `cipherscan` and `tlsobs`!
 		return runScanCmd(args)
 	}
 }
@@ -45,14 +51,18 @@ func run(args []string) int {
 func printRootUsage(w *os.File) {
 	fmt.Fprintf(w, `Usage:
   netsecobs scan [flags] <host[:port]>
+  netsecobs cert [flags] <pem-file>
+  netsecobs sync-refs [flags]
   netsecobs [flags] <host[:port]>
 
 Subcommands:
-  scan        Perform a full standalone DNS + SSLv2..TLSv1.3 + PQC + QUIC/HTTP/3 + HTTP/HSTS scan
+  scan        Perform a full DNS + SSLv2..TLSv1.3 + PQC + QUIC/H3 + HTTP/HSTS + Chrome/Firefox WebPKI scan
+  cert        Offline X.509/MTC parser, zlint, SCT verifier, and Chrome/Firefox simulator over a PEM file
+  sync-refs   Download fresh Chrome Root Store, Mozilla NSS, Chrome CT log_list, OneCRL, and CCADB feeds
   version     Print version information
   help        Show this help text
 
-Run 'netsecobs scan --help' for scan flags.
+Run 'netsecobs <subcommand> --help' for subcommand flags.
 `)
 }
 
@@ -72,6 +82,7 @@ func runScanCmd(args []string) int {
 		resolversCSV string
 		timeout      time.Duration
 		saveChains   string
+		refsDir      string
 		noColor      bool
 	)
 
@@ -89,10 +100,16 @@ func runScanCmd(args []string) int {
 	fs.StringVar(&resolversCSV, "resolver", "", "Comma-separated DNS resolver host:port list (defaults to system /etc/resolv.conf)")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "Per-probe connect and handshake timeout")
 	fs.StringVar(&saveChains, "save-chains", "", "Directory where verbatim raw certificate chains (.pem, .wire.bin, .ocsp.der) are written")
+	fs.StringVar(&refsDir, "refs-dir", "", "Optional directory of synced WebPKI reference feeds (defaults to embedded snapshot)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI terminal colors")
 
-	// Allow flags after positional target too (e.g. `netsecobs scan example.com -j`)
-	reordered := reorderFlagsFirst(args)
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"-http-port": true, "--http-port": true,
+		"-resolver": true, "--resolver": true,
+		"-timeout": true, "--timeout": true,
+		"-save-chains": true, "--save-chains": true,
+		"-refs-dir": true, "--refs-dir": true,
+	})
 	if err := fs.Parse(reordered); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -120,6 +137,7 @@ func runScanCmd(args []string) int {
 	opts.DisableHTTP = noHTTP
 	opts.HTTPPort = httpPort
 	opts.AllowPrivateIPs = allowPrivate
+	opts.RefsDir = refsDir
 
 	if resolversCSV != "" {
 		for _, r := range strings.Split(resolversCSV, ",") {
@@ -169,6 +187,149 @@ func runScanCmd(args []string) int {
 	return 0
 }
 
+func runCertCmd(args []string) int {
+	fs := flag.NewFlagSet("cert", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	var (
+		host     string
+		refsDir  string
+		jsonOut  bool
+		noColor  bool
+		enableAIA bool
+	)
+	fs.StringVar(&host, "host", "", "Optional hostname to verify SANs and static pins against")
+	fs.StringVar(&refsDir, "refs-dir", "", "Optional directory of synced WebPKI reference feeds")
+	fs.BoolVar(&enableAIA, "aia", false, "Allow live HTTP AIA intermediate chasing in Chrome simulation")
+	fs.BoolVar(&jsonOut, "json", false, "Output ChainAnalysis as JSON")
+	fs.BoolVar(&jsonOut, "j", false, "Output ChainAnalysis as JSON (shorthand)")
+	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI terminal colors")
+
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"-host": true, "--host": true,
+		"-refs-dir": true, "--refs-dir": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "error: expected <pem-file> path")
+		fs.Usage()
+		return 2
+	}
+
+	rawBytes, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read %s: %v\n", fs.Arg(0), err)
+		return 1
+	}
+
+	var ders [][]byte
+	rest := rawBytes
+	for {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if blk.Type == "CERTIFICATE" {
+			ders = append(ders, blk.Bytes)
+		}
+	}
+	if len(ders) == 0 && len(rawBytes) > 0 {
+		// Treat as raw single DER certificate
+		ders = [][]byte{rawBytes}
+	}
+	if len(ders) == 0 {
+		fmt.Fprintln(os.Stderr, "error: no certificates found in input file")
+		return 1
+	}
+
+	var refs *refsync.Bundle
+	if refsDir != "" {
+		refs, err = refsync.LoadBundleFromDir(refsDir)
+	} else {
+		refs, err = refsync.DefaultBundle()
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load reference bundle: %v\n", err)
+		return 1
+	}
+
+	sim, err := trustsim.NewSimulator(trustsim.Options{
+		Refs:            refs,
+		RunZLint:        true,
+		EnableChromeAIA: enableAIA,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init simulator: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	rawChain := model.NewRawCertChain(0, "offline-file", nil, ders, nil, nil)
+	analysis := sim.EvaluateChain(ctx, rawChain, host)
+
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(analysis)
+		return 0
+	}
+
+	useColor := !noColor && os.Getenv("NO_COLOR") == "" && isStdoutTerminal()
+	renderChainAnalyses(os.Stdout, []model.ChainAnalysis{analysis}, makePalette(useColor))
+	return 0
+}
+
+func runSyncRefsCmd(args []string) int {
+	fs := flag.NewFlagSet("sync-refs", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	var (
+		outDir       string
+		includeCCADB bool
+		jsonOut      bool
+	)
+	fs.StringVar(&outDir, "dir", "./data/refs", "Target directory for downloaded WebPKI reference feeds")
+	fs.BoolVar(&includeCCADB, "ccadb", true, "Also download CCADB PublicAllIntermediateCertsWithPEMCSV for Firefox intermediate preloading")
+	fs.BoolVar(&jsonOut, "json", false, "Output sync summary as JSON")
+
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := refsync.SyncAll(ctx, outDir, includeCCADB)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sync-refs failed: %v\n", err)
+		return 1
+	}
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		return 0
+	}
+	fmt.Printf("Synced WebPKI references into %s:\n", res.OutDir)
+	fmt.Printf("  Chrome Root Store anchors : %d\n", res.ChromeRootsCount)
+	fmt.Printf("  Firefox TLS Root anchors  : %d\n", res.FirefoxRootsCount)
+	fmt.Printf("  Chrome v3 CT Logs         : %d\n", res.CTLogsCount)
+	fmt.Printf("  Mozilla OneCRL entries    : %d\n", res.OneCRLCount)
+	fmt.Printf("  CCADB Interm Subjects     : %d\n", res.CCADBIntermSubjects)
+	return 0
+}
+
 func writeRawChainsToDir(dir string, chains []model.RawCertChain) ([]string, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
@@ -203,14 +364,7 @@ func writeRawChainsToDir(dir string, chains []model.RawCertChain) ([]string, err
 	return written, nil
 }
 
-// reorderFlagsFirst moves flags before positional arguments so `netsecobs scan example.com -j` works naturally.
-func reorderFlagsFirst(args []string) []string {
-	valueFlags := map[string]bool{
-		"-http-port": true, "--http-port": true,
-		"-resolver": true, "--resolver": true,
-		"-timeout": true, "--timeout": true,
-		"-save-chains": true, "--save-chains": true,
-	}
+func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
 	var flags, pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]

@@ -201,4 +201,5 @@ type RawScanObservation struct {
 	DNS               *DNSObservation       `json:"dns,omitempty"`
 	Endpoints         []EndpointObservation `json:"endpoints,omitempty"`
 	ObservedRawChains []RawCertChain        `json:"observed_raw_chains,omitempty"`
+	ChainAnalyses     []ChainAnalysis       `json:"chain_analyses,omitempty"`
 }

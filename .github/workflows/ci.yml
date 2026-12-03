@@ -38,6 +38,11 @@ jobs:
       - name: Wire & OpenSSL Differential Verification
         run: make test-diff-cipherscan
 
+      - name: Live End-to-End Scan Verification (j.vehent.org)
+        env:
+          NETSECOBS_LIVE_TESTS: "1"
+        run: go test -v -run TestLiveScanJVehentOrg ./cmd/netsecobs
+
       - name: Cross-Compile Static Binaries for Raspberry Pi (linux/arm64)
         run: |
           make build-pi

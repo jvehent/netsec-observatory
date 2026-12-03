@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jvehent/netsec-observatory/internal/tlshandshake"
 )
 
 func TestCLIScanAndSaveVerbatimRawChains(t *testing.T) {
@@ -101,4 +103,45 @@ func TestCLIScanAndSaveVerbatimRawChains(t *testing.T) {
 	if !foundPEM || !foundWire {
 		t.Fatalf("expected both .pem and .wire.bin raw chain artifacts saved, got entries=%v", entries)
 	}
+
+	// Also verify `netsecobs cert <saved.pem>` subcommand works offline on the saved verbatim PEM chain!
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".pem") {
+			certCode := run([]string{"cert", "--no-color", filepath.Join(chainsDir, e.Name())})
+			if certCode != 0 {
+				t.Fatalf("netsecobs cert exited with %d, want 0", certCode)
+			}
+		}
+	}
+}
+
+func TestLiveScanJVehentOrg(t *testing.T) {
+	if os.Getenv("NETSECOBS_LIVE_TESTS") != "1" {
+		t.Skip("skipping live internet scan of j.vehent.org (set NETSECOBS_LIVE_TESTS=1 to run)")
+	}
+	chainsDir := t.TempDir()
+	code := run([]string{
+		"scan",
+		"--no-color",
+		"--save-chains", chainsDir,
+		"j.vehent.org",
+	})
+	if code != 0 {
+		t.Fatalf("live scan of j.vehent.org failed with exit code %d", code)
+	}
+	entries, err := os.ReadDir(chainsDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("expected raw certificate chain artifacts saved for j.vehent.org, got err=%v count=%d", err, len(entries))
+	}
+
+	// Verify structured ChainAnalyses trust verdicts on the saved raw PEM chain via offline simulator too!
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".pem") {
+			certCode := run([]string{"cert", "--no-color", "--host", "j.vehent.org", filepath.Join(chainsDir, e.Name())})
+			if certCode != 0 {
+				t.Fatalf("offline cert analysis of j.vehent.org saved chain failed with exit code %d", certCode)
+			}
+		}
+	}
+	_ = tlshandshake.DefaultScanOptions
 }

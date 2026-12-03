@@ -237,11 +237,106 @@ func renderScanObservation(w io.Writer, obs *model.RawScanObservation, savedChai
 			i+1, ch.ChainSHA256, ch.SourceProtocol.String(), ch.Persona,
 			len(ch.CertsDER), len(ch.RawWireCertMsg), len(ch.RawChainPEM))
 	}
+	if len(obs.ChainAnalyses) > 0 {
+		renderChainAnalyses(w, obs.ChainAnalyses, pal)
+	}
 	if len(savedChainFiles) > 0 {
-		fmt.Fprintf(w, "Saved %d raw chain artifact(s) to disk:\n", len(savedChainFiles))
+		fmt.Fprintf(w, "\nSaved %d raw chain artifact(s) to disk:\n", len(savedChainFiles))
 		for _, f := range savedChainFiles {
 			fmt.Fprintf(w, "  - %s\n", f)
 		}
+	}
+}
+
+func renderChainAnalyses(w io.Writer, analyses []model.ChainAnalysis, pal palette) {
+	for idx, ca := range analyses {
+		shortHash := ca.ChainSHA256
+		if len(shortHash) > 16 {
+			shortHash = shortHash[:16]
+		}
+		fmt.Fprintf(w, "\n%s--- WebPKI & Browser Trust Analysis (Chain #%d %s) ---%s\n",
+			pal.bold, idx+1, shortHash, pal.reset)
+
+		if len(ca.Certificates) > 0 {
+			leaf := ca.Certificates[0]
+			fmt.Fprintf(w, "Leaf Subject : %s\n", leaf.SubjectDN)
+			fmt.Fprintf(w, "Leaf Issuer  : %s\n", leaf.IssuerDN)
+			if len(leaf.SANDNSNames) > 0 {
+				sans := leaf.SANDNSNames
+				suffix := ""
+				if len(sans) > 8 {
+					suffix = fmt.Sprintf(" (+%d more)", len(sans)-8)
+					sans = sans[:8]
+				}
+				fmt.Fprintf(w, "SANs         : %s%s\n", strings.Join(sans, ", "), suffix)
+			}
+			fmt.Fprintf(w, "Validity     : %s -> %s (%d days, type=%s)\n",
+				leaf.NotBefore.Format("2006-01-02"), leaf.NotAfter.Format("2006-01-02"), leaf.ValidityDays, leaf.ValidationType)
+			fmt.Fprintf(w, "Key & Sig    : %s (%d bits %s) / %s | pin-sha256=%s\n",
+				leaf.KeyAlgorithm, leaf.KeyBits, leaf.CurveOrParam, leaf.SignatureAlgorithm, leaf.PinSHA256)
+			if leaf.ZLint != nil {
+				fmt.Fprintf(w, "ZLint (Leaf) : errors=%d warnings=%d notices=%d\n",
+					leaf.ZLint.ErrorsCount, leaf.ZLint.WarningsCount, leaf.ZLint.NoticesCount)
+				for _, f := range leaf.ZLint.Findings {
+					if f.Status == "error" || f.Status == "fatal" || f.Status == "warn" {
+						fmt.Fprintf(w, "  - [%s] %s (%s): %s\n", f.Status, f.Name, f.Source, f.Details)
+					}
+				}
+			}
+		}
+
+		fmt.Fprintf(w, "Wire Chain   : %d certificate(s)\n", len(ca.Certificates))
+		for _, c := range ca.Certificates {
+			role := "Leaf"
+			if c.PositionInChain > 0 {
+				if c.IsSelfSigned {
+					role = "Root"
+				} else {
+					role = "Intermediate"
+				}
+			}
+			fmt.Fprintf(w, "  [%d] %-12s CN=%q -> Issuer=%q (%s %db, sha256=%s...)\n",
+				c.PositionInChain, role, c.SubjectCN, c.IssuerCN, c.KeyAlgorithm, c.KeyBits, c.SHA256Fingerprint[:12])
+		}
+		for _, anom := range ca.WireOrderAnomalies {
+			fmt.Fprintf(w, "  %s! Wire Anomaly:%s %s\n", pal.yellow, pal.reset, anom)
+		}
+
+		if len(ca.AllSCTs) > 0 {
+			fmt.Fprintf(w, "SCTs (%d)     :\n", len(ca.AllSCTs))
+			for _, sct := range ca.AllSCTs {
+				sigTag := pal.red + "INVALID" + pal.reset
+				if sct.SignatureValid {
+					sigTag = pal.green + "VALID" + pal.reset
+				}
+				fmt.Fprintf(w, "  - [%s] %s (%s, state=%s, source=%s, ts=%s)\n",
+					sigTag, sct.LogDescription, sct.LogOperator, sct.LogStatus, sct.Source, sct.Timestamp.Format("2006-01-02T15:04:05Z"))
+			}
+		} else {
+			fmt.Fprintf(w, "SCTs         : none\n")
+		}
+
+		renderVerdictLine(w, "Chrome ", ca.Chrome, pal)
+		renderVerdictLine(w, "Firefox", ca.Firefox, pal)
+	}
+}
+
+func renderVerdictLine(w io.Writer, label string, v model.BrowserTrustVerdict, pal palette) {
+	badge := pal.red + "✗ " + string(v.Status) + pal.reset
+	if v.Trusted {
+		badge = pal.green + "✓ " + string(v.Status) + pal.reset
+	}
+	extra := fmt.Sprintf("root=%q scts=%d/%d ops=%v sc081_max=%dd",
+		v.RootSubject, v.ValidSCTCount, v.RequiredSCTCount, v.DistinctCTOperators, v.SC081MaxAllowedDays)
+	if v.BrowserErrorCode != "" {
+		extra += " err=" + v.BrowserErrorCode
+	}
+	fmt.Fprintf(w, "Trust %-7s: %s (%s)\n", label, badge, extra)
+	for _, r := range v.Reasons {
+		fmt.Fprintf(w, "  - reason : %s\n", r)
+	}
+	for _, wn := range v.Warnings {
+		fmt.Fprintf(w, "  - warning: %s\n", wn)
 	}
 }
 

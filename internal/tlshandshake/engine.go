@@ -16,7 +16,9 @@ import (
 	"github.com/jvehent/netsec-observatory/internal/dnsprobe"
 	"github.com/jvehent/netsec-observatory/internal/iana"
 	"github.com/jvehent/netsec-observatory/internal/model"
+	"github.com/jvehent/netsec-observatory/internal/refsync"
 	"github.com/jvehent/netsec-observatory/internal/tlsprobe"
+	"github.com/jvehent/netsec-observatory/internal/trustsim"
 )
 
 // ScanOptions configures the full Tier-1 + Tier-2 + QUIC/HTTP/3 + HTTP + DNS endpoint scanner.
@@ -28,10 +30,12 @@ type ScanOptions struct {
 	IPv4Only         bool
 	IPv6Only         bool
 	ScanAllIPs       bool // By default scans primary IPv4 + primary IPv6; true scans every resolved A/AAAA
-	DisableQUIC      bool
-	DisableHTTP      bool
-	HTTPPort         int // Default 80; <0 skips Port 80 redirect check
-	UserAgent        string
+	DisableQUIC          bool
+	DisableHTTP          bool
+	DisableChainAnalysis bool // Set true on stateless remote Pi agents so WebPKI/trustsim runs centrally on Orchestrator
+	RefsDir              string
+	HTTPPort             int // Default 80; <0 skips Port 80 redirect check
+	UserAgent            string
 }
 
 // DefaultScanOptions returns standard production options for `netsecobs scan` and Raspberry Pi agents.
@@ -222,6 +226,33 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 		}
 
 		out.Endpoints = append(out.Endpoints, ep)
+	}
+
+	// 5. WebPKI Parsing, zlint, 3-channel SCT Verification, and Chrome & Firefox Browser Trust Simulation
+	if !e.opts.DisableChainAnalysis && len(out.ObservedRawChains) > 0 {
+		var refs *refsync.Bundle
+		if e.opts.RefsDir != "" {
+			refs, _ = refsync.LoadBundleFromDir(e.opts.RefsDir)
+		} else {
+			refs, _ = refsync.DefaultBundle()
+		}
+		if sim, simErr := trustsim.NewSimulator(trustsim.Options{
+			Refs:            refs,
+			RunZLint:        true,
+			EnableChromeAIA: true,
+		}); simErr == nil {
+			evalHost := ""
+			if net.ParseIP(host) == nil {
+				evalHost = host
+			}
+			for _, ch := range out.ObservedRawChains {
+				chainHost := evalHost
+				if ch.Persona == "no-sni" {
+					chainHost = evalHost
+				}
+				out.ChainAnalyses = append(out.ChainAnalyses, sim.EvaluateChain(ctx, ch, chainHost))
+			}
+		}
 	}
 
 	out.DurationMs = time.Since(start).Milliseconds()
