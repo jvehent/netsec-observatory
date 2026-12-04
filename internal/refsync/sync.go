@@ -24,7 +24,7 @@ const (
 	URLChromeRootCerts     = "https://chromium.googlesource.com/chromium/src/+/main/net/data/ssl/chrome_root_store/root_store.certs?format=TEXT"
 	URLMozillaCertdata     = "https://hg-edge.mozilla.org/projects/nss/raw-file/tip/lib/ckfw/builtins/certdata.txt"
 	URLChromeCTLogListV3   = "https://www.gstatic.com/ct/log_list/v3/log_list.json"
-	URLMozillaOneCRL       = "https://firefox.settings.services.mozilla.com/v1/buckets/security-state/collections/intermediates/records"
+	URLMozillaOneCRL       = "https://firefox.settings.services.mozilla.com/v1/buckets/security-state/collections/onecrl/records"
 	URLCCADBIntermediates  = "https://ccadb.my.salesforce-sites.com/mozilla/PublicAllIntermediateCertsWithPEMCSV"
 )
 

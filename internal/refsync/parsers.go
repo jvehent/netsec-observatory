@@ -414,7 +414,7 @@ func ParseCTLogListV3(jsonBytes []byte, bundle *Bundle) error {
 func ParseOneCRLJSON(jsonBytes []byte, bundle *Bundle) error {
 	var doc struct {
 		Data []struct {
-			Enabled      bool   `json:"enabled"`
+			Enabled      *bool  `json:"enabled"`
 			IssuerName   string `json:"issuerName"`
 			SerialNumber string `json:"serialNumber"`
 			PubKeyHash   string `json:"pubKeyHash"`
@@ -424,6 +424,9 @@ func ParseOneCRLJSON(jsonBytes []byte, bundle *Bundle) error {
 		return err
 	}
 	for _, rec := range doc.Data {
+		if rec.Enabled != nil && !*rec.Enabled {
+			continue
+		}
 		if rec.PubKeyHash != "" {
 			bundle.OneCRLByPubKeyHash[rec.PubKeyHash] = true
 		}

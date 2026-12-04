@@ -315,12 +315,14 @@ func (s *Simulator) simulateBrowser(
 		v.RevocationSource = "ocsp_staple"
 		return failVerdict(v, browser, model.TrustStatusRevoked, "certificate is marked REVOKED in stapled OCSP response")
 	}
-	for i := 0; i < len(builtChain)-1; i++ {
-		if revoked, src := s.isCertInOneCRL(builtChain[i]); revoked {
-			v.Revoked = true
-			v.RevocationSource = src
-			return failVerdict(v, browser, model.TrustStatusRevoked,
-				fmt.Sprintf("certificate %q is revoked in %s", builtChain[i].Subject.CommonName, src))
+	if browser == "firefox" {
+		for i := 0; i < len(builtChain)-1; i++ {
+			if revoked, src := s.isCertInOneCRL(builtChain[i]); revoked {
+				v.Revoked = true
+				v.RevocationSource = src
+				return failVerdict(v, browser, model.TrustStatusRevoked,
+					fmt.Sprintf("certificate %q is revoked in %s", builtChain[i].Subject.CommonName, src))
+			}
 		}
 	}
 	if leafMeta.MustStaple {

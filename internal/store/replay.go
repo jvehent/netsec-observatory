@@ -282,7 +282,7 @@ func (m *Manager) Replay(ctx context.Context, opts ReplayOptions) (*ReplayResult
 			// Reconstruct ChainAnalyses quickly using cached parsed chains + fast SAN hostname check!
 			obs.ChainAnalyses = obs.ChainAnalyses[:0]
 			for _, rch := range obs.ObservedRawChains {
-				if cached, ok := parsedChains[rch.ChainSHA256]; ok {
+				if cached, ok := parsedChains[rch.ChainSHA256]; ok && len(rch.RawSCTExtension) == 0 && len(rch.RawOCSPStaple) == 0 {
 					caCopy := cached.baseCA
 					caCopy.Persona = rch.Persona
 					caCopy.HostnameEvaluated = domain
