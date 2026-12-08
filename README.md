@@ -237,6 +237,13 @@ All data lives locally under `./data/`:
 
 # Re-parse all stored raw certificate chains and re-run analyzers offline without rescanning
 ./bin/netsecobs replay --data-dir ./data --reparse-chains
+
+# Harvest net-new scannable SAN/CN hostnames from collected certificates for follow-on campaigns
+./tools/compile_cert_domains.py --data-dir ./data --out ./data/cert-discovered-domains.txt
+
+# Run zero-BLOB multi-million-domain SQLite analytics and render high-DPI PNG figures
+./tools/corpus_analytics.py --data-dir ./data --out ./reports/corpus_deep_metrics.json
+./tools/render_figures.py --metrics ./reports/corpus_deep_metrics.json --out-dir ./reports/figures
 ```
 
 ---
