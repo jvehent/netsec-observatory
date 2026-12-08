@@ -16,7 +16,9 @@ coverage.txt
 *.db-shm
 *.db-wal
 
-# OS / Editor
+# OS / Editor / Python cache
 .DS_Store
 *.swp
 *~
+__pycache__/
+*.py[cod]
