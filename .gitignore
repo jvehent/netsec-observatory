@@ -12,9 +12,11 @@ coverage.txt
 
 # Local databases & runtime data
 /data/
+/hf-dataset/
 *.db
 *.db-shm
 *.db-wal
+*.parquet
 
 # OS / Editor / Python cache
 .DS_Store

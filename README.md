@@ -244,7 +244,17 @@ All data lives locally under `./data/`:
 # Run zero-BLOB multi-million-domain SQLite analytics and render high-DPI PNG figures
 ./tools/corpus_analytics.py --data-dir ./data --out ./reports/corpus_deep_metrics.json
 ./tools/render_figures.py --metrics ./reports/corpus_deep_metrics.json --out-dir ./reports/figures
+
+# Export sanitized Zstd-compressed Parquet tables + Hugging Face Dataset Card for public sharing
+./tools/export_parquet.py --data-dir ./data --out-dir ./hf-dataset --hf-repo jvehent/netsec-observatory-dec2026
 ```
+
+### Public 2.02M-Domain Parquet Dataset & Interactive Colab Notebook
+
+The December 2026 empirical dataset (**2,022,330 unique domains** · **1,581,492 active TLS endpoints** · **895,260 unique X.509 certificates** · **1,921,215 verified SCTs**) is queryable directly over HTTPS via DuckDB Range requests without downloading multi-gigabyte archives:
+
+- **Hugging Face Dataset:** [`jvehent/netsec-observatory-dec2026`](https://huggingface.co/datasets/jvehent/netsec-observatory-dec2026)
+- **Interactive Notebook:** [`notebooks/explore_dec2026_2m_dataset.ipynb`](notebooks/explore_dec2026_2m_dataset.ipynb) ([![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/jvehent/netsec-observatory/blob/main/notebooks/explore_dec2026_2m_dataset.ipynb))
 
 ---
 
