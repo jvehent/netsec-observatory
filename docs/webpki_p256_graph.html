@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>WebPKI NIST P-256 Impact Explorer — Root, Intermediate &amp; Leaf CAs (Dec 2026, 1.56M Hosts)</title>
+<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #f8fafc; color: #0f172a;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0f172a; color: #f1f5f9; }
+    .card { background: #1e293b !important; border-color: #334155 !important; }
+    button.pill { background: #0f172a; color: #cbd5e1; border-color: #334155; }
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  .btn-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button.pill {
+    font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 6px;
+    border: 1px solid #cbd5e1; background: #f1f5f9; color: #334155; cursor: pointer;
+  }
+  button.pill[data-active="true"] {
+    background: #2563eb; color: #ffffff; border-color: #2563eb;
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; padding-top: 6px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .text-xs { font-size: 12px; } .text-sm { font-size: 14px; }
+  .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .font-semibold { font-weight: 600; } .opacity-70 { opacity: 0.7; } .opacity-75 { opacity: 0.75; } .opacity-80 { opacity: 0.8; }
+  .flex { display: flex; } .flex-wrap { flex-wrap: wrap; } .items-center { align-items: center; } .justify-between { justify-content: space-between; }
+  .gap-2 { gap: 8px; } .gap-3 { gap: 12px; } .space-y-1\.5 > * + * { margin-top: 6px; }
+  .px-2 { padding-left: 8px; padding-right: 8px; } .py-0\.5 { padding-top: 2px; padding-bottom: 2px; } .rounded { border-radius: 4px; }
+  .block { display: block; } .underline { text-decoration: underline; background: none; border: 0; color: inherit; cursor: pointer; }
+  #wpki-stage { width: 100%; overflow-x: auto; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="toolbar">
+      <div>
+        <strong style="font-size:16px">WebPKI NIST P-256 Deprecation Impact Graph (1,558,607 Active TLS Endpoints)</strong>
+        <div class="text-xs opacity-75">NetSec Observatory (Dec 2026) — Mapping Root CAs → Intermediate CAs → Subscriber Leaf Certificates (<span id="wpki-shown-count" class="font-mono">1,558,607 active TLS hosts</span>)</div>
+      </div>
+      <div class="btn-group">
+        <button class="pill" data-wpki-mode="2d" data-active="true">2D D3.js Hierarchical Flow</button>
+        <button class="pill" data-wpki-mode="3d" data-active="false">3D Rotatable Tiered Graph</button>
+      </div>
+    </div>
+    <div class="toolbar" style="margin-top:10px; padding-top:10px; border-top:1px solid rgba(148,163,184,0.25)">
+      <div class="btn-group">
+        <span class="text-xs font-semibold opacity-75">Filter:</span>
+        <button class="pill" data-wpki-filter="all" data-active="true">All WebPKI (1.56M)</button>
+        <button class="pill" data-wpki-filter="p256_any" data-active="false">All P-256 Exposed (645.9k)</button>
+        <button class="pill" data-wpki-filter="p256_ca" data-active="false">Chrome Mar 2027 P-256 CA Block (250.6k)</button>
+        <button class="pill" data-wpki-filter="manual_risk" data-active="false">&gt;90d Non-ACME / Post-Mar-2027 Risk</button>
+      </div>
+      <div class="btn-group">
+        <span class="text-xs font-semibold opacity-75">Ribbon Scale:</span>
+        <button class="pill" data-wpki-scale="sqrt" data-active="true">Sqrt (Small CAs Visible)</button>
+        <button class="pill" data-wpki-scale="linear" data-active="false">Linear (True Volume)</button>
+      </div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:#dc2626"></i><strong>ECDSA P-256 Root / Intermediate CA</strong> (Blocked Chrome Mar 15, 2027: 250.6k hosts)</span>
+      <span><i class="dot" style="background:#d97706"></i><strong>Safe CA → P-256 Leaf (&lt;=90d ACME)</strong> (Auto-renews: 365.1k hosts)</span>
+      <span><i class="dot" style="background:#ea580c"></i><strong>Safe CA → P-256 Leaf (&gt;90d Non-ACME)</strong> (30.2k hosts; 10.3k single-cert)</span>
+      <span><i class="dot" style="background:#0d9488"></i><strong>Zero-P-256 Chain (RSA / P-384 End-to-End)</strong> (Untouched: 912.7k hosts)</span>
+    </div>
+  </div>
+
+  <div class="card" id="wpki-inspector"></div>
+
+  <div class="card" style="padding:10px">
+    <div id="wpki-stage"></div>
+  </div>
+</div>
+<script>
+
+(function() {
+  const RAW_TRIPLES = [{"root": "ROOT|ISRG Root X1 / YR (Let's Encrypt RSA)|RSA-4096|safe", "inter": "INT|Let's Encrypt YR1/YR2/R10-R13 (Safe RSA)|RSA-2048|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 391119, "acme": 391119, "after_mar2027": 0, "single_cert": 1790, "chrome_trusted": 381453}, {"root": "ROOT|ISRG Root X2 / YE (Let's Encrypt P-384)|ECDSA P-384|safe", "inter": "INT|Let's Encrypt YE1/YE2/E5-E8 (Safe P-384)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 297481, "acme": 297481, "after_mar2027": 0, "single_cert": 277030, "chrome_trusted": 291414}, {"root": "ROOT|GTS Root R4 (Google P-384)|ECDSA P-384|safe", "inter": "INT|GTS WE1 (P-256 CA \u2014 Blocked Mar 2027!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 239090, "acme": 239090, "after_mar2027": 0, "single_cert": 142428, "chrome_trusted": 239057}, {"root": "ROOT|Amazon Root CA 1/2 (RSA)|RSA-2048|safe", "inter": "INT|Amazon ACM RSA & P-384 CAs (Safe)|RSA-2048 / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 97931, "acme": 16, "after_mar2027": 64125, "single_cert": 1100, "chrome_trusted": 96258}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G2 / GeoTrust RSA CAs (Safe)|RSA-2048/4096|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 82113, "acme": 7273, "after_mar2027": 40744, "single_cert": 674, "chrome_trusted": 77529}, {"root": "ROOT|ISRG Root X1 / YR (Let's Encrypt RSA)|RSA-4096|safe", "inter": "INT|Let's Encrypt YR1/YR2/R10-R13 (Safe RSA)|RSA-2048|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 71977, "acme": 71977, "after_mar2027": 0, "single_cert": 449, "chrome_trusted": 70384}, {"root": "ROOT|GTS Root R1-R3 (Google RSA-4096)|RSA-4096|safe", "inter": "INT|GTS WR1 (Safe RSA Signing P-256 Leaves)|RSA-2048|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 67652, "acme": 67652, "after_mar2027": 0, "single_cert": 66472, "chrome_trusted": 67631}, {"root": "ROOT|Sectigo R46 / USERTrust RSA Roots|RSA-4096|safe", "inter": "INT|Sectigo R36/R40 RSA & P-384 CAs (Safe)|RSA-3072 / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 52410, "acme": 494, "after_mar2027": 27551, "single_cert": 412, "chrome_trusted": 49483}, {"root": "ROOT|GTS Root R1-R3 (Google RSA-4096)|RSA-4096|safe", "inter": "INT|GTS WR2/WR3 & Other (Safe RSA/P-384)|RSA-2048|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 40214, "acme": 40214, "after_mar2027": 0, "single_cert": 278, "chrome_trusted": 39726}, {"root": "ROOT|GlobalSign RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|GlobalSign RSA & P-384 CAs (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 40196, "acme": 15270, "after_mar2027": 12933, "single_cert": 284, "chrome_trusted": 38471}, {"root": "ROOT|DigiCert Global Root G3 (P-384)|ECDSA P-384|safe", "inter": "INT|DigiCert G3 / GeoTrust P-384 CAs (Safe)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 20999, "acme": 0, "after_mar2027": 12382, "single_cert": 1079, "chrome_trusted": 20753}, {"root": "ROOT|ISRG Root X2 / YE (Let's Encrypt P-384)|ECDSA P-384|safe", "inter": "INT|Let's Encrypt YE1/YE2/E5-E8 (Safe P-384)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 20298, "acme": 20298, "after_mar2027": 0, "single_cert": 19052, "chrome_trusted": 19576}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 20120, "acme": 2310, "after_mar2027": 7736, "single_cert": 165, "chrome_trusted": 16757}, {"root": "ROOT|Sectigo R46 / USERTrust RSA Roots|RSA-4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 19400, "acme": 2442, "after_mar2027": 9099, "single_cert": 90, "chrome_trusted": 17322}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|GoDaddy / Starfield G2 RSA CAs (Safe)|RSA-2048|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 14565, "acme": 1596, "after_mar2027": 8451, "single_cert": 2343, "chrome_trusted": 14204}, {"root": "ROOT|Sectigo R46 / USERTrust RSA Roots|RSA-4096|safe", "inter": "INT|Sectigo R36/R40 RSA & P-384 CAs (Safe)|RSA-3072 / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 10207, "acme": 91, "after_mar2027": 4835, "single_cert": 106, "chrome_trusted": 9737}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 8629, "acme": 48, "after_mar2027": 4399, "single_cert": 128, "chrome_trusted": 8096}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G2 / GeoTrust RSA CAs (Safe)|RSA-2048/4096|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 7964, "acme": 82, "after_mar2027": 4335, "single_cert": 70, "chrome_trusted": 7405}, {"root": "ROOT|GoDaddy / Starfield Roots (RSA)|RSA-2048/4096|safe", "inter": "INT|GoDaddy / Starfield G2 RSA CAs (Safe)|RSA-2048|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 7049, "acme": 2161, "after_mar2027": 1636, "single_cert": 45, "chrome_trusted": 6472}, {"root": "ROOT|Private / Self-Signed RSA & P-384|RSA / P-384|safe", "inter": "INT|Self-Signed / Appliance RSA & P-384|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 6086, "acme": 11, "after_mar2027": 3347, "single_cert": 13, "chrome_trusted": 0}, {"root": "ROOT|GlobalSign RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|GlobalSign RSA & P-384 CAs (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 4839, "acme": 2, "after_mar2027": 2425, "single_cert": 30, "chrome_trusted": 4485}, {"root": "ROOT|Sectigo R46 / USERTrust RSA Roots|RSA-4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 3330, "acme": 662, "after_mar2027": 1774, "single_cert": 26, "chrome_trusted": 3233}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 3170, "acme": 241, "after_mar2027": 1133, "single_cert": 48, "chrome_trusted": 2945}, {"root": "ROOT|GTS Root R1-R3 (Google RSA-4096)|RSA-4096|safe", "inter": "INT|GTS WR1 (Safe RSA Signing P-256 Leaves)|RSA-2048|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 2721, "acme": 2721, "after_mar2027": 0, "single_cert": 15, "chrome_trusted": 2692}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|ZeroSSL ECC DV CA 2 (P-256 CA!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 2462, "acme": 2462, "after_mar2027": 0, "single_cert": 2315, "chrome_trusted": 2344}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G2 / GeoTrust RSA CAs (Safe)|RSA-2048/4096|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 2451, "acme": 0, "after_mar2027": 1121, "single_cert": 1586, "chrome_trusted": 2207}, {"root": "ROOT|GlobalSign RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|GlobalSign RSA & P-384 CAs (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 2401, "acme": 0, "after_mar2027": 1598, "single_cert": 1428, "chrome_trusted": 2324}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo OV/DV/EV E36 & E40 (P-256 CAs!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 2087, "acme": 0, "after_mar2027": 1280, "single_cert": 1777, "chrome_trusted": 1938}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 1963, "acme": 0, "after_mar2027": 1200, "single_cert": 1797, "chrome_trusted": 1786}, {"root": "ROOT|GTS Root R4 (Google P-384)|ECDSA P-384|safe", "inter": "INT|GTS WE2 (P-256 CA \u2014 Blocked Mar 2027!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 1748, "acme": 1748, "after_mar2027": 0, "single_cert": 139, "chrome_trusted": 1362}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 1486, "acme": 0, "after_mar2027": 960, "single_cert": 38, "chrome_trusted": 1435}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|ZeroSSL ECC DV CA 2 (P-256 CA!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 1300, "acme": 1300, "after_mar2027": 0, "single_cert": 1299, "chrome_trusted": 1295}, {"root": "ROOT|Amazon Root CA 3 (P-256 ROOT!)|ECDSA P-256|p256_ca", "inter": "INT|Amazon ECDSA 256 [14 CAs] (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 1200, "acme": 0, "after_mar2027": 881, "single_cert": 1153, "chrome_trusted": 1182}, {"root": "ROOT|GoDaddy / Starfield Roots (RSA)|RSA-2048/4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 1189, "acme": 1189, "after_mar2027": 0, "single_cert": 4, "chrome_trusted": 1165}, {"root": "ROOT|SSL.com ECC & RSA Roots (P-384/RSA)|P-384 / RSA|safe", "inter": "INT|SSL.com Cloudflare ECC CA 3/4 (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 892, "acme": 892, "after_mar2027": 0, "single_cert": 123, "chrome_trusted": 892}, {"root": "ROOT|SSL.com ECC & RSA Roots (P-384/RSA)|P-384 / RSA|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 863, "acme": 16, "after_mar2027": 200, "single_cert": 8, "chrome_trusted": 833}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 856, "acme": 258, "after_mar2027": 401, "single_cert": 835, "chrome_trusted": 831}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|GoDaddy / Starfield G2 RSA CAs (Safe)|RSA-2048|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 731, "acme": 59, "after_mar2027": 439, "single_cert": 8, "chrome_trusted": 671}, {"root": "ROOT|GoDaddy / Starfield Roots (RSA)|RSA-2048/4096|safe", "inter": "INT|GoDaddy / Starfield G2 RSA CAs (Safe)|RSA-2048|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 686, "acme": 22, "after_mar2027": 335, "single_cert": 7, "chrome_trusted": 644}, {"root": "ROOT|Private / Self-Signed RSA & P-384|RSA / P-384|safe", "inter": "INT|Self-Signed / Appliance RSA & P-384|RSA / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 563, "acme": 1, "after_mar2027": 481, "single_cert": 11, "chrome_trusted": 0}, {"root": "ROOT|GlobalSign RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 545, "acme": 0, "after_mar2027": 455, "single_cert": 3, "chrome_trusted": 535}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 542, "acme": 0, "after_mar2027": 270, "single_cert": 457, "chrome_trusted": 541}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 535, "acme": 0, "after_mar2027": 400, "single_cert": 504, "chrome_trusted": 508}, {"root": "ROOT|Amazon Root CA 4 (P-384)|ECDSA P-384|safe", "inter": "INT|Amazon ACM RSA & P-384 CAs (Safe)|RSA-2048 / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 463, "acme": 0, "after_mar2027": 393, "single_cert": 423, "chrome_trusted": 459}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo OV/DV/EV E36 & E40 (P-256 CAs!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 454, "acme": 0, "after_mar2027": 192, "single_cert": 421, "chrome_trusted": 430}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G3 / GeoTrust P-384 CAs (Safe)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 339, "acme": 0, "after_mar2027": 284, "single_cert": 249, "chrome_trusted": 335}, {"root": "ROOT|SSL.com ECC & RSA Roots (P-384/RSA)|P-384 / RSA|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 335, "acme": 0, "after_mar2027": 212, "single_cert": 327, "chrome_trusted": 213}, {"root": "ROOT|DigiCert Global Root G3 (P-384)|ECDSA P-384|safe", "inter": "INT|DigiCert G3 / GeoTrust P-384 CAs (Safe)|ECDSA P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 314, "acme": 0, "after_mar2027": 100, "single_cert": 6, "chrome_trusted": 302}, {"root": "ROOT|Microsec e-Szigno RSA/P-384 Roots|RSA / P-384|safe", "inter": "INT|Microsec e-Szigno ECC OV [4 CAs] (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 189, "acme": 0, "after_mar2027": 57, "single_cert": 189, "chrome_trusted": 186}, {"root": "ROOT|Microsec e-Szigno RSA/P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 177, "acme": 0, "after_mar2027": 150, "single_cert": 4, "chrome_trusted": 170}, {"root": "ROOT|ISRG Root X1 / YR (Let's Encrypt RSA)|RSA-4096|safe", "inter": "INT|Let's Encrypt YE1/YE2/E5-E8 (Safe P-384)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 170, "acme": 170, "after_mar2027": 0, "single_cert": 156, "chrome_trusted": 0}, {"root": "ROOT|USERTrust ECC Root (Sectigo P-384)|ECDSA P-384|safe", "inter": "INT|Internet2 / InCommon ECC CAs (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 150, "acme": 0, "after_mar2027": 0, "single_cert": 150, "chrome_trusted": 150}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 147, "acme": 102, "after_mar2027": 0, "single_cert": 0, "chrome_trusted": 138}, {"root": "ROOT|Private / Self-Signed RSA & P-384|RSA / P-384|safe", "inter": "INT|Self-Signed / Appliance RSA & P-384|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 145, "acme": 0, "after_mar2027": 145, "single_cert": 145, "chrome_trusted": 0}, {"root": "ROOT|GTS Root R1-R3 (Google RSA-4096)|RSA-4096|safe", "inter": "INT|GTS WR2/WR3 & Other (Safe RSA/P-384)|RSA-2048|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 119, "acme": 119, "after_mar2027": 0, "single_cert": 20, "chrome_trusted": 20}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 114, "acme": 1, "after_mar2027": 51, "single_cert": 112, "chrome_trusted": 110}, {"root": "ROOT|SSL.com ECC & RSA Roots (P-384/RSA)|P-384 / RSA|safe", "inter": "INT|SSL.com Cloudflare ECC CA 3/4 (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 79, "acme": 0, "after_mar2027": 72, "single_cert": 38, "chrome_trusted": 79}, {"root": "ROOT|Private / Self-Signed P-256 Roots|ECDSA P-256|p256_private", "inter": "INT|Self-Signed / Appliance P-256 CAs|ECDSA P-256|p256_private", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 73, "acme": 0, "after_mar2027": 69, "single_cert": 57, "chrome_trusted": 0}, {"root": "ROOT|Sectigo R46 / USERTrust RSA Roots|RSA-4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 70, "acme": 0, "after_mar2027": 51, "single_cert": 65, "chrome_trusted": 63}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 66, "acme": 66, "after_mar2027": 0, "single_cert": 62, "chrome_trusted": 49}, {"root": "ROOT|Microsec e-Szigno RSA/P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 64, "acme": 0, "after_mar2027": 28, "single_cert": 1, "chrome_trusted": 62}, {"root": "ROOT|SSL.com ECC & RSA Roots (P-384/RSA)|P-384 / RSA|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 64, "acme": 0, "after_mar2027": 54, "single_cert": 63, "chrome_trusted": 64}, {"root": "ROOT|GlobalSign RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|GlobalSign RSA & P-384 CAs (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 61, "acme": 0, "after_mar2027": 38, "single_cert": 43, "chrome_trusted": 59}, {"root": "ROOT|DigiCert Global Root G3 (P-384)|ECDSA P-384|safe", "inter": "INT|Apple Public Server ECC CA 1 (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 55, "acme": 0, "after_mar2027": 0, "single_cert": 8, "chrome_trusted": 54}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 51, "acme": 0, "after_mar2027": 19, "single_cert": 41, "chrome_trusted": 49}, {"root": "ROOT|DigiCert Global Root G3 (P-384)|ECDSA P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 50, "acme": 0, "after_mar2027": 5, "single_cert": 50, "chrome_trusted": 50}, {"root": "ROOT|ISRG Root X1 / YR (Let's Encrypt RSA)|RSA-4096|safe", "inter": "INT|Let's Encrypt YE1/YE2/E5-E8 (Safe P-384)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 45, "acme": 45, "after_mar2027": 0, "single_cert": 45, "chrome_trusted": 0}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo OV/DV/EV E36 & E40 (P-256 CAs!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 44, "acme": 44, "after_mar2027": 0, "single_cert": 39, "chrome_trusted": 39}, {"root": "ROOT|GTS Root R1-R3 (Google RSA-4096)|RSA-4096|safe", "inter": "INT|GTS WR1 (Safe RSA Signing P-256 Leaves)|RSA-2048|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 44, "acme": 44, "after_mar2027": 0, "single_cert": 1, "chrome_trusted": 41}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G2 / GeoTrust RSA CAs (Safe)|RSA-2048/4096|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 42, "acme": 0, "after_mar2027": 33, "single_cert": 39, "chrome_trusted": 40}, {"root": "ROOT|DigiCert Global Root G3 (P-384)|ECDSA P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 40, "acme": 0, "after_mar2027": 24, "single_cert": 0, "chrome_trusted": 39}, {"root": "ROOT|SSL.com ECC & RSA Roots (P-384/RSA)|P-384 / RSA|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 39, "acme": 0, "after_mar2027": 12, "single_cert": 0, "chrome_trusted": 34}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 38, "acme": 0, "after_mar2027": 2, "single_cert": 38, "chrome_trusted": 38}, {"root": "ROOT|ISRG Root X1 / YR (Let's Encrypt RSA)|RSA-4096|safe", "inter": "INT|Let's Encrypt YR1/YR2/R10-R13 (Safe RSA)|RSA-2048|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 34, "acme": 34, "after_mar2027": 0, "single_cert": 34, "chrome_trusted": 0}, {"root": "ROOT|GlobalSign RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 31, "acme": 0, "after_mar2027": 25, "single_cert": 2, "chrome_trusted": 28}, {"root": "ROOT|Private / Self-Signed P-256 Roots|ECDSA P-256|p256_private", "inter": "INT|Self-Signed / Appliance P-256 CAs|ECDSA P-256|p256_private", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 31, "acme": 31, "after_mar2027": 0, "single_cert": 24, "chrome_trusted": 0}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G3 / GeoTrust P-384 CAs (Safe)|ECDSA P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 30, "acme": 0, "after_mar2027": 25, "single_cert": 0, "chrome_trusted": 28}, {"root": "ROOT|DigiCert Global Root G3 (P-384)|ECDSA P-384|safe", "inter": "INT|DigiCert G3 / GeoTrust P-384 CAs (Safe)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 29, "acme": 0, "after_mar2027": 12, "single_cert": 23, "chrome_trusted": 26}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G3 / GeoTrust P-384 CAs (Safe)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 26, "acme": 26, "after_mar2027": 0, "single_cert": 26, "chrome_trusted": 26}, {"root": "ROOT|ISRG Root X1 / YR (Let's Encrypt RSA)|RSA-4096|safe", "inter": "INT|Let's Encrypt YR1/YR2/R10-R13 (Safe RSA)|RSA-2048|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 23, "acme": 23, "after_mar2027": 0, "single_cert": 23, "chrome_trusted": 0}, {"root": "ROOT|GTS Root R1-R3 (Google RSA-4096)|RSA-4096|safe", "inter": "INT|GTS WR1 (Safe RSA Signing P-256 Leaves)|RSA-2048|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 22, "acme": 22, "after_mar2027": 0, "single_cert": 19, "chrome_trusted": 22}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Internet2 / InCommon ECC CAs (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 21, "acme": 0, "after_mar2027": 0, "single_cert": 21, "chrome_trusted": 18}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G3 / GeoTrust P-384 CAs (Safe)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 18, "acme": 1, "after_mar2027": 14, "single_cert": 18, "chrome_trusted": 15}, {"root": "ROOT|Private / Self-Signed P-256 Roots|ECDSA P-256|p256_private", "inter": "INT|Self-Signed / Appliance P-256 CAs|ECDSA P-256|p256_private", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 18, "acme": 0, "after_mar2027": 18, "single_cert": 0, "chrome_trusted": 0}, {"root": "ROOT|Amazon Root CA 4 (P-384)|ECDSA P-384|safe", "inter": "INT|Amazon ECDSA 256 [14 CAs] (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 17, "acme": 17, "after_mar2027": 0, "single_cert": 16, "chrome_trusted": 17}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 16, "acme": 16, "after_mar2027": 0, "single_cert": 16, "chrome_trusted": 13}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|DigiCert G2 / GeoTrust RSA CAs (Safe)|RSA-2048/4096|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 13, "acme": 0, "after_mar2027": 7, "single_cert": 0, "chrome_trusted": 8}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 13, "acme": 0, "after_mar2027": 9, "single_cert": 9, "chrome_trusted": 0}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G3 / GeoTrust P-384 CAs (Safe)|ECDSA P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 11, "acme": 0, "after_mar2027": 11, "single_cert": 0, "chrome_trusted": 11}, {"root": "ROOT|GTS Root R1-R3 (Google RSA-4096)|RSA-4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 11, "acme": 11, "after_mar2027": 0, "single_cert": 0, "chrome_trusted": 0}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Internet2 / InCommon ECC CAs (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 11, "acme": 0, "after_mar2027": 0, "single_cert": 11, "chrome_trusted": 11}, {"root": "ROOT|USERTrust ECC Root (Sectigo P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 10, "acme": 0, "after_mar2027": 0, "single_cert": 10, "chrome_trusted": 9}, {"root": "ROOT|Private / Self-Signed RSA & P-384|RSA / P-384|safe", "inter": "INT|Self-Signed / Appliance RSA & P-384|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 9, "acme": 0, "after_mar2027": 8, "single_cert": 9, "chrome_trusted": 0}, {"root": "ROOT|DigiCert Global Root G3 (P-384)|ECDSA P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 8, "acme": 0, "after_mar2027": 6, "single_cert": 8, "chrome_trusted": 7}, {"root": "ROOT|USERTrust ECC Root (Sectigo P-384)|ECDSA P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 8, "acme": 8, "after_mar2027": 0, "single_cert": 8, "chrome_trusted": 0}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|ZeroSSL ECC DV CA 2 (P-256 CA!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 8, "acme": 0, "after_mar2027": 8, "single_cert": 8, "chrome_trusted": 8}, {"root": "ROOT|Sectigo Root E46 (P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 7, "acme": 0, "after_mar2027": 5, "single_cert": 7, "chrome_trusted": 6}, {"root": "ROOT|DigiCert Global Root G3 (P-384)|ECDSA P-384|safe", "inter": "INT|DigiCert G3 / GeoTrust P-384 CAs (Safe)|ECDSA P-384|safe", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 7, "acme": 0, "after_mar2027": 3, "single_cert": 1, "chrome_trusted": 6}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Let's Encrypt YE1/YE2/E5-E8 (Safe P-384)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 7, "acme": 7, "after_mar2027": 0, "single_cert": 7, "chrome_trusted": 0}, {"root": "ROOT|USERTrust ECC Root (Sectigo P-384)|ECDSA P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 7, "acme": 0, "after_mar2027": 0, "single_cert": 7, "chrome_trusted": 5}, {"root": "ROOT|USERTrust ECC Root (Sectigo P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo OV/DV/EV E36 & E40 (P-256 CAs!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 6, "acme": 0, "after_mar2027": 0, "single_cert": 6, "chrome_trusted": 3}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 6, "acme": 6, "after_mar2027": 0, "single_cert": 6, "chrome_trusted": 0}, {"root": "ROOT|DigiCert Global Root G3 (P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 5, "acme": 0, "after_mar2027": 1, "single_cert": 5, "chrome_trusted": 2}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|DigiCert G2 / GeoTrust RSA CAs (Safe)|RSA-2048/4096|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 5, "acme": 0, "after_mar2027": 0, "single_cert": 0, "chrome_trusted": 5}, {"root": "ROOT|USERTrust ECC Root (Sectigo P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 4, "acme": 0, "after_mar2027": 2, "single_cert": 4, "chrome_trusted": 4}, {"root": "ROOT|Private / Self-Signed RSA & P-384|RSA / P-384|safe", "inter": "INT|Self-Signed / Appliance RSA & P-384|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 4, "acme": 4, "after_mar2027": 0, "single_cert": 2, "chrome_trusted": 0}, {"root": "ROOT|USERTrust ECC Root (Sectigo P-384)|ECDSA P-384|safe", "inter": "INT|Internet2 / InCommon ECC CAs (P-256!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 3, "acme": 0, "after_mar2027": 0, "single_cert": 3, "chrome_trusted": 3}, {"root": "ROOT|Private / Self-Signed P-256 Roots|ECDSA P-256|p256_private", "inter": "INT|Self-Signed / Appliance P-256 CAs|ECDSA P-256|p256_private", "leaf": "LEAF|RSA-3072 / RSA-4096 Leaf (Strong RSA)|RSA-3072+|safe_rsa3k", "hosts": 3, "acme": 0, "after_mar2027": 3, "single_cert": 0, "chrome_trusted": 0}, {"root": "ROOT|GlobalSign RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|GTS WR2/WR3 & Other (Safe RSA/P-384)|RSA-2048|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 3, "acme": 3, "after_mar2027": 0, "single_cert": 0, "chrome_trusted": 0}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Let's Encrypt YR1/YR2/R10-R13 (Safe RSA)|RSA-2048|safe", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 3, "acme": 3, "after_mar2027": 0, "single_cert": 0, "chrome_trusted": 0}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 2, "acme": 0, "after_mar2027": 0, "single_cert": 0, "chrome_trusted": 0}, {"root": "ROOT|Private / Self-Signed P-256 Roots|ECDSA P-256|p256_private", "inter": "INT|Self-Signed / Appliance P-256 CAs|ECDSA P-256|p256_private", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 2, "acme": 0, "after_mar2027": 2, "single_cert": 2, "chrome_trusted": 0}, {"root": "ROOT|GlobalSign RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (>90d Manual / OV / ACM)|ECDSA P-256|p256_leaf_manual", "hosts": 2, "acme": 0, "after_mar2027": 2, "single_cert": 2, "chrome_trusted": 2}, {"root": "ROOT|Sectigo R46 / USERTrust RSA Roots|RSA-4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 2, "acme": 0, "after_mar2027": 2, "single_cert": 2, "chrome_trusted": 2}, {"root": "ROOT|DigiCert Global Roots G1/G2 (RSA)|RSA-2048/4096|safe", "inter": "INT|DigiCert G2 / GeoTrust RSA CAs (Safe)|RSA-2048/4096|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 2, "acme": 2, "after_mar2027": 0, "single_cert": 2, "chrome_trusted": 2}, {"root": "ROOT|USERTrust ECC Root (Sectigo P-384)|ECDSA P-384|safe", "inter": "INT|Sectigo OV/DV/EV E36 & E40 (P-256 CAs!)|ECDSA P-256|p256_ca", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 2, "acme": 0, "after_mar2027": 0, "single_cert": 2, "chrome_trusted": 0}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Let's Encrypt YE1/YE2/E5-E8 (Safe P-384)|ECDSA P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 2, "acme": 2, "after_mar2027": 0, "single_cert": 2, "chrome_trusted": 0}, {"root": "ROOT|USERTrust ECC Root (Sectigo P-384)|ECDSA P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 1, "acme": 1, "after_mar2027": 0, "single_cert": 1, "chrome_trusted": 0}, {"root": "ROOT|GlobalSign RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-384 / P-521 Leaf (CNSA Stopgap)|ECDSA P-384/521|safe_p384", "hosts": 1, "acme": 0, "after_mar2027": 1, "single_cert": 1, "chrome_trusted": 1}, {"root": "ROOT|GTS Root R1-R3 (Google RSA-4096)|RSA-4096|safe", "inter": "INT|Other Public RSA & P-384 Intermediates (Safe)|RSA / P-384|safe", "leaf": "LEAF|ECDSA P-256 Leaf (<=90d ACME Auto-Renewable)|ECDSA P-256|p256_leaf_acme", "hosts": 1, "acme": 1, "after_mar2027": 0, "single_cert": 1, "chrome_trusted": 0}, {"root": "ROOT|Other Public RSA & P-384 Roots|RSA / P-384|safe", "inter": "INT|Sectigo Reseller & Other P-256 CAs (cPanel, GoGetSSL...)|ECDSA P-256|p256_ca", "leaf": "LEAF|RSA-2048 / Classical Leaf (Zero ECC)|RSA-2048|safe_rsa2k", "hosts": 1, "acme": 0, "after_mar2027": 1, "single_cert": 0, "chrome_trusted": 0}];
+
+  const COLORS = {
+    p256_ca:          "#dc2626", // Crimson: Blocked by Chrome Mar 15, 2027 (P-256 Root or Intermediate)
+    p256_private:     "#991b1b", // Dark red: Private/Self-signed P-256 CA
+    p256_poison:      "#ef4444", // Bright red: Non-P-256 leaf poisoned by upstream P-256 CA!
+    p256_leaf_acme:   "#d97706", // Amber: Safe CA -> P-256 Leaf (<=90d ACME auto-renewable)
+    p256_leaf_manual: "#ea580c", // Deep orange: Safe CA -> P-256 Leaf (>90d manual/OV/ACM)
+    safe_p384:        "#0891b2", // Cyan/Teal: End-to-end P-384/P-521 CNSA 1.0 stopgap
+    safe_rsa3k:       "#15803d", // Deep Green: Strong RSA-3072/4096
+    safe_rsa2k:       "#0d9488", // Teal-Green: Safe RSA-2048 (Zero ECC)
+    safe:             "#0d9488"
+  };
+
+  let state = {
+    mode: "2d",          // "2d" (D3 SVG Hierarchical Flow) | "3d" (Interactive 3D Rotatable Tiered Graph)
+    filter: "all",       // "all" | "p256_any" | "p256_ca" | "manual_risk"
+    scale: "sqrt",       // "sqrt" | "linear"
+    selectedId: null,
+    hoveredId: null,
+    rotY: -0.52,
+    rotX: 0.24,
+    zoom3d: 1.0,
+    autoSpin: false
+  };
+
+  function parseMeta(rawId) {
+    const parts = rawId.split("|");
+    return { id: rawId, tierTag: parts[0], label: parts[1], keyType: parts[2], status: parts[3] };
+  }
+
+  function tripleMatchesFilter(t, f) {
+    const r = parseMeta(t.root), m = parseMeta(t.inter), l = parseMeta(t.leaf);
+    const isP256CA = (r.status === "p256_ca" || m.status === "p256_ca" || r.status === "p256_private" || m.status === "p256_private");
+    const isP256Leaf = (l.status === "p256_leaf_acme" || l.status === "p256_leaf_manual");
+    if (f === "all") return true;
+    if (f === "p256_any") return isP256CA || isP256Leaf;
+    if (f === "p256_ca") return isP256CA;
+    if (f === "manual_risk") {
+      if (isP256CA && (t.after_mar2027 > 0 || t.hosts > t.acme)) return true;
+      if (l.status === "p256_leaf_manual") return true;
+      return false;
+    }
+    return true;
+  }
+
+  function edgeCategory(t) {
+    const r = parseMeta(t.root), m = parseMeta(t.inter), l = parseMeta(t.leaf);
+    const isP256CA = (r.status === "p256_ca" || m.status === "p256_ca" || r.status === "p256_private" || m.status === "p256_private");
+    const isP256Leaf = (l.status === "p256_leaf_acme" || l.status === "p256_leaf_manual");
+    if (isP256CA && !isP256Leaf) return "p256_poison";
+    if (isP256CA) return "p256_ca";
+    if (l.status === "p256_leaf_manual") return "p256_leaf_manual";
+    if (l.status === "p256_leaf_acme") return "p256_leaf_acme";
+    if (l.status === "safe_p384") return "safe_p384";
+    if (l.status === "safe_rsa3k") return "safe_rsa3k";
+    return "safe_rsa2k";
+  }
+
+  function buildGraph() {
+    const activeTriples = RAW_TRIPLES.filter(t => tripleMatchesFilter(t, state.filter));
+    const nodeMap = new Map();
+
+    function ensureNode(rawId, tier) {
+      if (!nodeMap.has(rawId)) {
+        const meta = parseMeta(rawId);
+        nodeMap.set(rawId, {
+          ...meta,
+          tier,
+          hosts: 0,
+          acme: 0,
+          after_mar2027: 0,
+          single_cert: 0,
+          chrome_trusted: 0,
+          p256_ca_hosts: 0,
+          p256_leaf_hosts: 0
+        });
+      }
+      return nodeMap.get(rawId);
+    }
+
+    const edge1Map = new Map(); // root -> inter
+    const edge2Map = new Map(); // inter -> leaf
+
+    for (const t of activeTriples) {
+      const rn = ensureNode(t.root, 0);
+      const mn = ensureNode(t.inter, 1);
+      const ln = ensureNode(t.leaf, 2);
+      const cat = edgeCategory(t);
+      const isP256CA = (cat === "p256_ca" || cat === "p256_poison");
+      const isP256Leaf = (ln.status === "p256_leaf_acme" || ln.status === "p256_leaf_manual");
+
+      for (const n of [rn, mn, ln]) {
+        n.hosts += t.hosts;
+        n.acme += t.acme;
+        n.after_mar2027 += t.after_mar2027;
+        n.single_cert += t.single_cert;
+        n.chrome_trusted += t.chrome_trusted;
+        if (isP256CA) n.p256_ca_hosts += t.hosts;
+        if (isP256Leaf) n.p256_leaf_hosts += t.hosts;
+      }
+
+      const k1 = t.root + ">>>" + t.inter + ">>>" + (isP256CA ? "p256_ca" : (isP256Leaf ? "p256_leaf_acme" : "safe"));
+      if (!edge1Map.has(k1)) {
+        edge1Map.set(k1, {
+          id: k1, sourceId: t.root, targetId: t.inter,
+          cat: (rn.status === "p256_ca" || mn.status === "p256_ca" || rn.status === "p256_private" || mn.status === "p256_private") ? "p256_ca" : (isP256Leaf ? "p256_leaf_acme" : "safe"),
+          hosts: 0, acme: 0, after_mar2027: 0, single_cert: 0
+        });
+      }
+      const e1 = edge1Map.get(k1);
+      e1.hosts += t.hosts; e1.acme += t.acme; e1.after_mar2027 += t.after_mar2027; e1.single_cert += t.single_cert;
+
+      const k2 = t.inter + ">>>" + t.leaf + ">>>" + cat;
+      if (!edge2Map.has(k2)) {
+        edge2Map.set(k2, {
+          id: k2, sourceId: t.inter, targetId: t.leaf,
+          cat, hosts: 0, acme: 0, after_mar2027: 0, single_cert: 0
+        });
+      }
+      const e2 = edge2Map.get(k2);
+      e2.hosts += t.hosts; e2.acme += t.acme; e2.after_mar2027 += t.after_mar2027; e2.single_cert += t.single_cert;
+    }
+
+    const nodes = Array.from(nodeMap.values());
+    const edges = [...edge1Map.values(), ...edge2Map.values()];
+    return { nodes, edges, activeTriples };
+  }
+
+  function nodeColor(n) {
+    if (n.status === "p256_ca") return COLORS.p256_ca;
+    if (n.status === "p256_private") return COLORS.p256_private;
+    if (n.status === "p256_leaf_manual") return COLORS.p256_leaf_manual;
+    if (n.status === "p256_leaf_acme") return COLORS.p256_leaf_acme;
+    if (n.status === "safe_p384") return COLORS.safe_p384;
+    if (n.status === "safe_rsa3k") return COLORS.safe_rsa3k;
+    if (n.p256_ca_hosts > 0 && n.tier === 0) return "#0284c7"; // Safe P-384 root with P-256 child intermediate!
+    return COLORS.safe;
+  }
+
+  function weightFn(hosts) {
+    return state.scale === "sqrt" ? Math.max(2.2, Math.pow(hosts, 0.44)) : Math.max(1.5, hosts);
+  }
+
+  function fmt(n) { return n.toLocaleString("en-US"); }
+  function pct(a, b) { return b > 0 ? (100 * a / b).toFixed(2) + "%" : "0.00%"; }
+
+  function getConnectedSet(focusId, activeTriples) {
+    if (!focusId) return null;
+    const nodeSet = new Set([focusId]);
+    for (const t of activeTriples) {
+      if (t.root === focusId || t.inter === focusId || t.leaf === focusId) {
+        nodeSet.add(t.root);
+        nodeSet.add(t.inter);
+        nodeSet.add(t.leaf);
+      }
+    }
+    return nodeSet;
+  }
+
+  function updateInspector(graph) {
+    const focusId = state.hoveredId || state.selectedId;
+    const panel = document.getElementById("wpki-inspector");
+    const totalShown = graph.activeTriples.reduce((s, t) => s + t.hosts, 0);
+    document.getElementById("wpki-shown-count").textContent = fmt(totalShown) + " active TLS hosts";
+
+    if (!focusId) {
+      const p256ca = graph.activeTriples.filter(t => {
+        const cat = edgeCategory(t); return cat === "p256_ca" || cat === "p256_poison";
+      }).reduce((s, t) => s + t.hosts, 0);
+      const p256leafSafeCA = graph.activeTriples.filter(t => {
+        const cat = edgeCategory(t); return cat === "p256_leaf_acme" || cat === "p256_leaf_manual";
+      }).reduce((s, t) => s + t.hosts, 0);
+      const safeAll = totalShown - p256ca - p256leafSafeCA;
+
+      panel.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="font-semibold text-sm">Click or hover any Root CA, Intermediate CA, or Leaf Pool to trace its full WebPKI trust cone</span>
+            <p class="text-xs opacity-75 mt-0.5">Showing <strong>${fmt(totalShown)}</strong> cert-bearing TLS endpoints across 3 WebPKI tiers (${graph.nodes.filter(n=>n.tier===0).length} Root groups → ${graph.nodes.filter(n=>n.tier===1).length} Intermediate groups → ${graph.nodes.filter(n=>n.tier===2).length} Leaf pools).</p>
+          </div>
+          <div class="flex flex-wrap gap-3 text-xs font-mono">
+            <span style="color:#dc2626">● Mar 2027 P-256 CA Block: <strong>${fmt(p256ca)}</strong> (${pct(p256ca, 1558607)})</span>
+            <span style="color:#d97706">● Safe CA → P-256 Leaf: <strong>${fmt(p256leafSafeCA)}</strong> (${pct(p256leafSafeCA, 1558607)})</span>
+            <span style="color:#0d9488">● Zero-P-256 Chains: <strong>${fmt(safeAll)}</strong> (${pct(safeAll, 1558607)})</span>
+          </div>
+        </div>`;
+      return;
+    }
+
+    const n = graph.nodes.find(x => x.id === focusId);
+    if (!n) return;
+    const tierName = n.tier === 0 ? "Tier 1 — Root CA" : (n.tier === 1 ? "Tier 2 — Intermediate CA" : "Tier 3 — Subscriber Leaf Certificate Pool");
+    let badge = `<span class="px-2 py-0.5 rounded text-xs font-semibold" style="background:#0d948822;color:#0d9488;border:1px solid #0d948855">SAFE FROM CHROME MAR 2027 CA BAN</span>`;
+    if (n.status === "p256_ca") {
+      badge = `<span class="px-2 py-0.5 rounded text-xs font-semibold" style="background:#dc262622;color:#dc2626;border:1px solid #dc262666">DISTRUSTED IN CHROME MAR 15, 2027 (ECDSA P-256 CA KEY)</span>`;
+    } else if (n.status === "p256_private") {
+      badge = `<span class="px-2 py-0.5 rounded text-xs font-semibold" style="background:#991b1b22;color:#dc2626;border:1px solid #dc262666">PRIVATE / SELF-SIGNED P-256 CA</span>`;
+    } else if (n.status === "p256_leaf_acme" || n.status === "p256_leaf_manual") {
+      badge = `<span class="px-2 py-0.5 rounded text-xs font-semibold" style="background:#d9770622;color:#d97706;border:1px solid #d9770666">ECDSA P-256 SUBSCRIBER LEAF (${pct(n.acme, n.hosts)} <=90d ACME)</span>`;
+    } else if (n.p256_ca_hosts > 0 && n.tier === 0) {
+      badge = `<span class="px-2 py-0.5 rounded text-xs font-semibold" style="background:#0284c722;color:#0284c7;border:1px solid #0284c766">SAFE ${n.keyType} ROOT ANCHORING ${fmt(n.p256_ca_hosts)} P-256 INTERMEDIATE HOSTS</span>`;
+    }
+
+    // Connected counterparts
+    const related = graph.activeTriples.filter(t => t.root === n.id || t.inter === n.id || t.leaf === n.id)
+      .sort((a, b) => b.hosts - a.hosts).slice(0, 4);
+    const relHtml = related.map(t => {
+      const rL = parseMeta(t.root).label.replace(/ \(.*\)/, "");
+      const mL = parseMeta(t.inter).label.replace(/ \(.*\)/, "");
+      const lL = parseMeta(t.leaf).label.replace(/ \(.*\)/, "");
+      return `<span class="inline-block mr-3">${rL} → <strong>${mL}</strong> → ${lL}: <strong>${fmt(t.hosts)}</strong></span>`;
+    }).join("");
+
+    panel.innerHTML = `
+      <div class="space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs font-mono uppercase opacity-70">${tierName}</span>
+            <strong class="text-sm">${n.label}</strong>
+            <span class="text-xs font-mono px-1.5 py-0.5 rounded border border-current opacity-80">Key: ${n.keyType}</span>
+            ${badge}
+          </div>
+          ${state.selectedId ? `<button id="wpki-clear-sel" class="text-xs underline opacity-80 hover:opacity-100">Clear pinned selection</button>` : ""}
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs pt-1">
+          <div><span class="opacity-70 block">Live TLS Endpoints</span><strong class="font-mono">${fmt(n.hosts)} (${pct(n.hosts, 1558607)})</strong></div>
+          <div><span class="opacity-70 block">&lt;=90d ACME Auto-Renew</span><strong class="font-mono">${fmt(n.acme)} (${pct(n.acme, n.hosts)})</strong></div>
+          <div><span class="opacity-70 block">Single-Cert (No Dual RSA)</span><strong class="font-mono">${fmt(n.single_cert)} (${pct(n.single_cert, n.hosts)})</strong></div>
+          <div><span class="opacity-70 block">Chained to P-256 CA</span><strong class="font-mono" style="color:${n.p256_ca_hosts>0?'#dc2626':'inherit'}">${fmt(n.p256_ca_hosts)}</strong></div>
+          <div><span class="opacity-70 block">Expires &gt;= Mar 15, 2027</span><strong class="font-mono">${fmt(n.after_mar2027)}</strong></div>
+        </div>
+        <div class="text-xs opacity-80 pt-0.5 truncate" title="${relHtml.replace(/<[^>]+>/g,'')}">Top paths: ${relHtml}</div>
+      </div>`;
+    const btn = document.getElementById("wpki-clear-sel");
+    if (btn) btn.onclick = () => { state.selectedId = null; render(); };
+  }
+
+  // ===========================================================================
+  // 2D Hierarchical Sankey / DAG Renderer (D3.js v7 when available + pure SVG)
+  // ===========================================================================
+  function render2D(graph) {
+    const container = document.getElementById("wpki-stage");
+    const W = Math.max(760, container.clientWidth || 980);
+    const H = 560;
+    const padX = 18, padTop = 34, padBot = 16;
+    const nodeW = 16;
+    const colX = [padX + 195, Math.round(W * 0.50) - 8, W - padX - 225];
+
+    const tiers = [0, 1, 2].map(tier => {
+      const list = graph.nodes.filter(n => n.tier === tier);
+      // Sort P-256 CA exposed to top so users immediately see them grouped cleanly, then by host volume!
+      list.sort((a, b) => {
+        const aScore = (a.status === "p256_ca" ? 2 : (a.p256_ca_hosts > 0 ? 1 : 0));
+        const bScore = (b.status === "p256_ca" ? 2 : (b.p256_ca_hosts > 0 ? 1 : 0));
+        if (aScore !== bScore) return bScore - aScore;
+        return b.hosts - a.hosts;
+      });
+      const gap = Math.min(8, Math.max(3, (H - padTop - padBot) / Math.max(1, list.length * 3.5)));
+      const availH = H - padTop - padBot - gap * Math.max(0, list.length - 1);
+      const weights = list.map(n => weightFn(n.hosts));
+      const sumW = weights.reduce((s, w) => s + w, 0) || 1;
+      let y = padTop;
+      list.forEach((n, idx) => {
+        const h = Math.max(6, (weights[idx] / sumW) * availH);
+        n.x = colX[tier];
+        n.y = y;
+        n.h = h;
+        n.outOffset = 0;
+        n.inOffset = 0;
+        y += h + gap;
+      });
+      return list;
+    });
+
+    const nodeById = new Map(graph.nodes.map(n => [n.id, n]));
+    // Sort edges by source Y then target Y to minimize crossings
+    const edges = graph.edges.slice().sort((a, b) => {
+      const sa = nodeById.get(a.sourceId), sb = nodeById.get(b.sourceId);
+      if (sa.tier !== sb.tier) return sa.tier - sb.tier;
+      if (sa.y !== sb.y) return sa.y - sb.y;
+      return nodeById.get(a.targetId).y - nodeById.get(b.targetId).y;
+    });
+
+    // Compute proportional ribbon thickness within each node
+    const outSum = new Map(), inSum = new Map();
+    for (const e of edges) {
+      const w = weightFn(e.hosts);
+      e._w = w;
+      outSum.set(e.sourceId, (outSum.get(e.sourceId) || 0) + w);
+      inSum.set(e.targetId, (inSum.get(e.targetId) || 0) + w);
+    }
+    for (const e of edges) {
+      const s = nodeById.get(e.sourceId), t = nodeById.get(e.targetId);
+      const sh = Math.max(1.5, (e._w / (outSum.get(s.id) || 1)) * s.h);
+      const th = Math.max(1.5, (e._w / (inSum.get(t.id) || 1)) * t.h);
+      e.sy = s.y + s.outOffset + sh / 2;
+      e.ty = t.y + t.inOffset + th / 2;
+      e.strokeW = Math.max(1.4, (sh + th) / 2);
+      s.outOffset += sh;
+      t.inOffset += th;
+    }
+
+    const focusId = state.hoveredId || state.selectedId;
+    const connSet = getConnectedSet(focusId, graph.activeTriples);
+
+    const NS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("height", String(H));
+    svg.style.display = "block";
+    svg.style.minWidth = "740px";
+
+    // Column titles
+    const titles = [
+      { x: colX[0] + 8, anchor: "end", text: "TIER 1: ROOT CAs (3/95 P-256)" },
+      { x: colX[1] + 8, anchor: "middle", text: "TIER 2: INTERMEDIATE CAs (45/518 P-256)" },
+      { x: colX[2] + 8, anchor: "start", text: "TIER 3: SUBSCRIBER LEAF CERTS (1.56M HOSTS)" }
+    ];
+    for (const t of titles) {
+      const tx = document.createElementNS(NS, "text");
+      tx.setAttribute("x", String(t.x));
+      tx.setAttribute("y", "19");
+      tx.setAttribute("text-anchor", t.anchor);
+      tx.setAttribute("font-size", "12");
+      tx.setAttribute("font-weight", "700");
+      tx.setAttribute("fill", "currentColor");
+      tx.style.opacity = "0.78";
+      tx.textContent = t.text;
+      svg.appendChild(tx);
+    }
+
+    // Draw edges (D3 linkHorizontal Bezier curves)
+    const linkGen = (window.d3 && window.d3.linkHorizontal)
+      ? window.d3.linkHorizontal().x(d => d[0]).y(d => d[1])
+      : (d => {
+          const mx = (d.source[0] + d.target[0]) / 2;
+          return `M${d.source[0]},${d.source[1]} C${mx},${d.source[1]} ${mx},${d.target[1]} ${d.target[0]},${d.target[1]}`;
+        });
+
+    for (const e of edges) {
+      const s = nodeById.get(e.sourceId), t = nodeById.get(e.targetId);
+      const p = document.createElementNS(NS, "path");
+      const dStr = linkGen({ source: [s.x + nodeW, e.sy], target: [t.x, e.ty] });
+      p.setAttribute("d", dStr);
+      p.setAttribute("fill", "none");
+      const col = COLORS[e.cat] || COLORS.safe;
+      p.setAttribute("stroke", col);
+      p.setAttribute("stroke-width", String(e.strokeW));
+
+      let op = (e.cat === "p256_ca" || e.cat === "p256_poison") ? 0.62 : (e.cat.startsWith("p256_leaf") ? 0.38 : 0.22);
+      if (connSet) {
+        const activeEdge = connSet.has(s.id) && connSet.has(t.id) && (s.id === focusId || t.id === focusId || graph.activeTriples.some(tr => (tr.root===focusId||tr.inter===focusId||tr.leaf===focusId) && ((tr.root===s.id&&tr.inter===t.id)||(tr.inter===s.id&&tr.leaf===t.id))));
+        op = activeEdge ? 0.85 : 0.05;
+      }
+      p.setAttribute("stroke-opacity", String(op));
+      p.style.transition = "stroke-opacity 120ms ease";
+      svg.appendChild(p);
+    }
+
+    // Draw nodes & labels
+    for (const n of graph.nodes) {
+      const g = document.createElementNS(NS, "g");
+      g.style.cursor = "pointer";
+      const isDim = connSet && !connSet.has(n.id);
+      g.style.opacity = isDim ? "0.2" : "1";
+
+      const rect = document.createElementNS(NS, "rect");
+      rect.setAttribute("x", String(n.x));
+      rect.setAttribute("y", String(n.y));
+      rect.setAttribute("width", String(nodeW));
+      rect.setAttribute("height", String(n.h));
+      rect.setAttribute("rx", "3");
+      rect.setAttribute("fill", nodeColor(n));
+      if (state.selectedId === n.id || state.hoveredId === n.id) {
+        rect.setAttribute("stroke", "currentColor");
+        rect.setAttribute("stroke-width", "2");
+      }
+      g.appendChild(rect);
+
+      const label = document.createElementNS(NS, "text");
+      const cy = n.y + n.h / 2 + 4;
+      if (n.tier === 0) {
+        label.setAttribute("x", String(n.x - 6));
+        label.setAttribute("text-anchor", "end");
+      } else if (n.tier === 2) {
+        label.setAttribute("x", String(n.x + nodeW + 6));
+        label.setAttribute("text-anchor", "start");
+      } else {
+        label.setAttribute("x", String(n.x + nodeW + 6));
+        label.setAttribute("text-anchor", "start");
+      }
+      label.setAttribute("y", String(cy));
+      label.setAttribute("font-size", "12");
+      label.setAttribute("font-weight", (n.status === "p256_ca" || n.hosts > 50000) ? "700" : "500");
+      label.setAttribute("fill", n.status === "p256_ca" ? "#dc2626" : "currentColor");
+      const shortLbl = n.label.length > 34 && n.tier === 1 ? n.label.slice(0, 32) + "…" : n.label;
+      label.textContent = `${shortLbl} (${n.hosts >= 10000 ? (n.hosts/1000).toFixed(1)+'k' : fmt(n.hosts)})`;
+      g.appendChild(label);
+
+      g.onmouseenter = () => { state.hoveredId = n.id; render(); };
+      g.onmouseleave = () => { state.hoveredId = null; render(); };
+      g.onclick = (ev) => {
+        ev.stopPropagation();
+        state.selectedId = (state.selectedId === n.id) ? null : n.id;
+        render();
+      };
+      svg.appendChild(g);
+    }
+
+    svg.onclick = () => { if (state.selectedId) { state.selectedId = null; render(); } };
+    container.innerHTML = "";
+    container.appendChild(svg);
+  }
+
+  // ===========================================================================
+  // 3D Rotatable Tiered WebPKI Network Renderer (Interactive Canvas Orbit)
+  // ===========================================================================
+  let animFrame = null;
+  function render3D(graph) {
+    const container = document.getElementById("wpki-stage");
+    let canvas = container.querySelector("canvas");
+    const W = Math.max(640, container.clientWidth || 960);
+    const H = 560;
+    const dpr = window.devicePixelRatio || 1;
+
+    if (!canvas) {
+      container.innerHTML = "";
+      canvas = document.createElement("canvas");
+      canvas.style.width = "100%";
+      canvas.style.height = H + "px";
+      canvas.style.cursor = "grab";
+      container.appendChild(canvas);
+
+      let dragging = false, lastX = 0, lastY = 0;
+      canvas.addEventListener("pointerdown", e => {
+        dragging = true; lastX = e.clientX; lastY = e.clientY;
+        canvas.style.cursor = "grabbing";
+      });
+      window.addEventListener("pointerup", () => {
+        dragging = false; if (canvas) canvas.style.cursor = "grab";
+      });
+      canvas.addEventListener("pointermove", e => {
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+        if (dragging) {
+          state.rotY += (e.clientX - lastX) * 0.007;
+          state.rotX = Math.max(-1.1, Math.min(1.1, state.rotX + (e.clientY - lastY) * 0.007));
+          lastX = e.clientX; lastY = e.clientY;
+          draw3DFrame(canvas, graph);
+          return;
+        }
+        // Hit-test projected 3D nodes
+        let hit = null, bestD = 22;
+        for (const n of (canvas._projNodes || [])) {
+          const dist = Math.hypot(mx - n.px, my - n.py);
+          if (dist < Math.max(12, n.pr + 5) && dist < bestD) { bestD = dist; hit = n.id; }
+        }
+        if (hit !== state.hoveredId) {
+          state.hoveredId = hit;
+          updateInspector(graph);
+          draw3DFrame(canvas, graph);
+        }
+      });
+      canvas.addEventListener("click", () => {
+        if (state.hoveredId) {
+          state.selectedId = (state.selectedId === state.hoveredId) ? null : state.hoveredId;
+          updateInspector(graph);
+          draw3DFrame(canvas, graph);
+        }
+      });
+      canvas.addEventListener("wheel", e => {
+        e.preventDefault();
+        state.zoom3d = Math.max(0.55, Math.min(2.1, state.zoom3d * (e.deltaY < 0 ? 1.08 : 0.92)));
+        draw3DFrame(canvas, graph);
+      }, { passive: false });
+    }
+
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+
+    // Assign 3D coordinates across 3 Z-planes (-250 = Root CAs, 0 = Intermediate CAs, +250 = Leaf Pools)
+    const zPlanes = [-250, 0, 250];
+    [0, 1, 2].forEach(tier => {
+      const list = graph.nodes.filter(n => n.tier === tier).sort((a, b) => b.hosts - a.hosts);
+      const count = list.length;
+      list.forEach((n, idx) => {
+        if (tier === 2) {
+          // Vertical arc for the 5 leaf pools
+          const t = count === 1 ? 0 : (idx / (count - 1)) - 0.5;
+          n.x3 = zPlanes[tier];
+          n.y3 = t * 270;
+          n.z3 = Math.sin(t * Math.PI) * 95;
+        } else {
+          // Golden-angle / elliptical ring on the Y-Z plane at X = zPlanes[tier]
+          const angle = (idx / Math.max(1, count)) * Math.PI * 2;
+          const radiusY = tier === 1 ? 185 : 165;
+          const radiusZ = tier === 1 ? 175 : 145;
+          n.x3 = zPlanes[tier];
+          n.y3 = Math.sin(angle) * radiusY;
+          n.z3 = Math.cos(angle) * radiusZ;
+        }
+      });
+    });
+
+    draw3DFrame(canvas, graph);
+  }
+
+  function draw3DFrame(canvas, graph) {
+    const dpr = window.devicePixelRatio || 1;
+    const W = canvas.width / dpr, H = canvas.height / dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, W, H);
+
+    const fg = getComputedStyle(document.body).color || "#1f2937";
+    const cosY = Math.cos(state.rotY), sinY = Math.sin(state.rotY);
+    const cosX = Math.cos(state.rotX), sinX = Math.sin(state.rotX);
+    const fov = 720 * state.zoom3d;
+
+    function project(x, y, z) {
+      const x1 = x * cosY - z * sinY;
+      const z1 = x * sinY + z * cosY;
+      const y2 = y * cosX - z1 * sinX;
+      const z2 = y * sinX + z1 * cosX;
+      const s = fov / Math.max(180, fov + z2 + 420);
+      return { px: W / 2 + x1 * s, py: H / 2 + y2 * s, z: z2, s };
+    }
+
+    // Draw subtle 3D tier plane rings
+    for (const [ti, xp, title] of [[0, -250, "ROOT CAs"], [1, 0, "INTERMEDIATE CAs"], [2, 250, "SUBSCRIBER LEAVES"]]) {
+      ctx.beginPath();
+      for (let a = 0; a <= 48; a++) {
+        const ang = (a / 48) * Math.PI * 2;
+        const p = project(xp, Math.sin(ang) * 195, Math.cos(ang) * 180);
+        if (a === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
+      }
+      ctx.strokeStyle = fg;
+      ctx.globalAlpha = 0.11;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      const tp = project(xp, -215, 0);
+      ctx.globalAlpha = 0.65;
+      ctx.fillStyle = fg;
+      ctx.font = "700 12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(title, tp.px, tp.py);
+    }
+
+    const nodeById = new Map(graph.nodes.map(n => [n.id, n]));
+    for (const n of graph.nodes) {
+      const p = project(n.x3, n.y3, n.z3);
+      n.px = p.px; n.py = p.py; n.pz = p.z;
+      n.pr = Math.max(5, Math.min(26, Math.pow(n.hosts, 0.23) * 1.45 * p.s));
+    }
+
+    const focusId = state.hoveredId || state.selectedId;
+    const connSet = getConnectedSet(focusId, graph.activeTriples);
+
+    // Draw 3D curved edges back-to-front
+    const sortedEdges = graph.edges.slice().sort((a, b) => {
+      const za = (nodeById.get(a.sourceId).pz + nodeById.get(a.targetId).pz) / 2;
+      const zb = (nodeById.get(b.sourceId).pz + nodeById.get(b.targetId).pz) / 2;
+      return zb - za;
+    });
+
+    for (const e of sortedEdges) {
+      const s = nodeById.get(e.sourceId), t = nodeById.get(e.targetId);
+      const col = COLORS[e.cat] || COLORS.safe;
+      let alpha = (e.cat === "p256_ca" || e.cat === "p256_poison") ? 0.72 : (e.cat.startsWith("p256_leaf") ? 0.42 : 0.20);
+      if (connSet) {
+        const active = connSet.has(s.id) && connSet.has(t.id);
+        alpha = active ? 0.90 : 0.04;
+      }
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = Math.max(1.1, Math.min(11, Math.pow(e.hosts, 0.25) * 0.48));
+      ctx.beginPath();
+      ctx.moveTo(s.px, s.py);
+      const cpx = (s.px + t.px) / 2;
+      const cpy = (s.py + t.py) / 2 - 14;
+      ctx.quadraticCurveTo(cpx, cpy, t.px, t.py);
+      ctx.stroke();
+    }
+
+    // Draw 3D spheres back-to-front
+    const sortedNodes = graph.nodes.slice().sort((a, b) => b.pz - a.pz);
+    for (const n of sortedNodes) {
+      const isDim = connSet && !connSet.has(n.id);
+      ctx.globalAlpha = isDim ? 0.16 : 0.95;
+      const col = nodeColor(n);
+
+      if (n.status === "p256_ca" && !isDim) {
+        ctx.save();
+        ctx.globalAlpha = 0.24;
+        ctx.fillStyle = "#dc2626";
+        ctx.beginPath();
+        ctx.arc(n.px, n.py, n.pr + 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(n.px, n.py, n.pr, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (state.selectedId === n.id || state.hoveredId === n.id) {
+        ctx.strokeStyle = fg;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
+
+      if (!isDim && (n.hosts >= 1500 || n.status === "p256_ca" || state.hoveredId === n.id || state.selectedId === n.id)) {
+        ctx.fillStyle = n.status === "p256_ca" ? "#dc2626" : fg;
+        ctx.font = `${n.status === "p256_ca" || n.hosts > 40000 ? "700" : "500"} 12px sans-serif`;
+        ctx.textAlign = n.px < W * 0.35 ? "right" : (n.px > W * 0.65 ? "left" : "center");
+        const ox = n.px < W * 0.35 ? -(n.pr + 6) : (n.px > W * 0.65 ? (n.pr + 6) : 0);
+        const oy = ox === 0 ? -(n.pr + 6) : 4;
+        const lbl = n.label.replace(/ \(.*\)/, "");
+        ctx.fillText(lbl, n.px + ox, n.py + oy);
+      }
+    }
+
+    ctx.globalAlpha = 0.65;
+    ctx.fillStyle = fg;
+    ctx.font = "12px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("Drag to rotate 3D WebPKI tiers · Scroll to zoom · Click any sphere to pin trust cone", 14, H - 12);
+
+    canvas._projNodes = sortedNodes;
+    ctx.restore();
+  }
+
+  function render() {
+    if (animFrame) { cancelAnimationFrame(animFrame); animFrame = null; }
+    const graph = buildGraph();
+    updateInspector(graph);
+
+    document.querySelectorAll("[data-wpki-mode]").forEach(b => {
+      b.dataset.active = String(b.getAttribute("data-wpki-mode") === state.mode);
+    });
+    document.querySelectorAll("[data-wpki-filter]").forEach(b => {
+      b.dataset.active = String(b.getAttribute("data-wpki-filter") === state.filter);
+    });
+    document.querySelectorAll("[data-wpki-scale]").forEach(b => {
+      b.dataset.active = String(b.getAttribute("data-wpki-scale") === state.scale);
+    });
+
+    if (state.mode === "2d") {
+      render2D(graph);
+    } else {
+      render3D(graph);
+      if (state.autoSpin) {
+        const tick = () => {
+          if (state.mode !== "3d" || !state.autoSpin) return;
+          state.rotY += 0.0045;
+          const c = document.querySelector("#wpki-stage canvas");
+          if (c) draw3DFrame(c, graph);
+          animFrame = requestAnimationFrame(tick);
+        };
+        animFrame = requestAnimationFrame(tick);
+      }
+    }
+  }
+
+  window.addEventListener("DOMContentLoaded", () => {
+    document.querySelectorAll("[data-wpki-mode]").forEach(b => {
+      b.onclick = () => { state.mode = b.getAttribute("data-wpki-mode"); state.autoSpin = (state.mode === "3d"); render(); };
+    });
+    document.querySelectorAll("[data-wpki-filter]").forEach(b => {
+      b.onclick = () => { state.filter = b.getAttribute("data-wpki-filter"); state.selectedId = null; render(); };
+    });
+    document.querySelectorAll("[data-wpki-scale]").forEach(b => {
+      b.onclick = () => { state.scale = b.getAttribute("data-wpki-scale"); render(); };
+    });
+    window.addEventListener("resize", () => render());
+    window.addEventListener("themechange", () => render());
+    render();
+  });
+  // Also fire immediately if DOM already loaded (e.g. inside Colab cell output)
+  if (document.readyState !== "loading") {
+    setTimeout(() => {
+      document.querySelectorAll("[data-wpki-mode]").forEach(b => {
+        b.onclick = () => { state.mode = b.getAttribute("data-wpki-mode"); state.autoSpin = (state.mode === "3d"); render(); };
+      });
+      document.querySelectorAll("[data-wpki-filter]").forEach(b => {
+        b.onclick = () => { state.filter = b.getAttribute("data-wpki-filter"); state.selectedId = null; render(); };
+      });
+      document.querySelectorAll("[data-wpki-scale]").forEach(b => {
+        b.onclick = () => { state.scale = b.getAttribute("data-wpki-scale"); render(); };
+      });
+      render();
+    }, 30);
+  }
+})();
+
+</script>
+</body>
+</html>
