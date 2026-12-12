@@ -7,11 +7,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/jvehent/netsec-observatory/internal/model"
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 )
 
 const defaultScannerUserAgent = "NetSecObservatory/0.2 (+https://github.com/jvehent/netsec-observatory)"
@@ -27,12 +29,14 @@ var trackedSecurityHeaders = []string{
 
 // HTTPProbeOptions configures HTTP/80 redirect auditing and HTTPS header collection.
 type HTTPProbeOptions struct {
-	Hostname   string
-	IP         string
-	HTTPSPort  int
-	HTTPPort   int // Defaults to 80; set < 0 to disable Port 80 check
-	Timeout    time.Duration
-	UserAgent  string
+	Hostname        string
+	IP              string
+	HTTPSPort       int
+	HTTPPort        int // Defaults to 80; set < 0 to disable Port 80 check
+	Timeout         time.Duration
+	UserAgent       string
+	AllowPrivateIPs bool
+	ExcludedCIDRs   []netip.Prefix
 }
 
 // ProbeHTTP performs the Port 80 cleartext redirect audit and Port 443 (or HTTPSPort) HTTPS header inspection.
@@ -61,9 +65,11 @@ func ProbeHTTP(ctx context.Context, opts HTTPProbeOptions) *model.HTTPObservatio
 
 func probePort80(ctx context.Context, opts HTTPProbeOptions, obs *model.HTTPObservation) {
 	obs.Port80Attempted = true
-	dialer := &net.Dialer{Timeout: opts.Timeout}
+	dialer := netguard.NewDialer(opts.Timeout, opts.AllowPrivateIPs, opts.ExcludedCIDRs)
 	tr := &http.Transport{
-		DisableKeepAlives: true,
+		DisableKeepAlives:      true,
+		MaxResponseHeaderBytes: 64 * 1024,
+		ResponseHeaderTimeout:  opts.Timeout,
 		DialContext: func(dCtx context.Context, network, _ string) (net.Conn, error) {
 			return dialer.DialContext(dCtx, network, formatIPPort(opts.IP, opts.HTTPPort))
 		},
@@ -103,10 +109,10 @@ func probePort80(ctx context.Context, opts HTTPProbeOptions, obs *model.HTTPObse
 		_ = resp.Body.Close()
 
 		obs.Port80Open = true
-		loc := resp.Header.Get("Location")
+		loc := netguard.ClampString(resp.Header.Get("Location"), 4096)
 		rh := model.RedirectHop{
 			HopNumber:  hop,
-			RequestURL: curURL,
+			RequestURL: netguard.ClampString(curURL, 4096),
 			StatusCode: resp.StatusCode,
 			Location:   loc,
 		}
@@ -119,7 +125,7 @@ func probePort80(ctx context.Context, opts HTTPProbeOptions, obs *model.HTTPObse
 				rh.SameHost = strings.EqualFold(nextHost, hostHeader)
 				rh.UpgradedTLS = strings.EqualFold(nextU.Scheme, "https")
 				obs.Port80Hops = append(obs.Port80Hops, rh)
-				obs.Port80FinalURL = nextU.String()
+				obs.Port80FinalURL = netguard.ClampString(nextU.String(), 4096)
 
 				if rh.UpgradedTLS {
 					obs.Port80RedirectsToHTTPS = true
@@ -152,12 +158,14 @@ func probeHTTPSHeaders(ctx context.Context, opts HTTPProbeOptions, obs *model.HT
 		sni = opts.Hostname
 	}
 
-	dialer := &net.Dialer{Timeout: opts.Timeout}
+	dialer := netguard.NewDialer(opts.Timeout, opts.AllowPrivateIPs, opts.ExcludedCIDRs)
 	// Note: Setting DialContext + TLSClientConfig + ForceAttemptHTTP2=true enables Go's standard HTTP/2
 	// ALPN negotiation ("h2", "http/1.1") while pinning the underlying TCP connection to opts.IP:opts.HTTPSPort!
 	tr := &http.Transport{
-		DisableKeepAlives: true,
-		ForceAttemptHTTP2: true,
+		DisableKeepAlives:      true,
+		ForceAttemptHTTP2:      true,
+		MaxResponseHeaderBytes: 64 * 1024,
+		ResponseHeaderTimeout:  opts.Timeout,
 		DialContext: func(dCtx context.Context, network, _ string) (net.Conn, error) {
 			return dialer.DialContext(dCtx, network, formatIPPort(opts.IP, opts.HTTPSPort))
 		},
@@ -204,20 +212,25 @@ func probeHTTPSHeaders(ctx context.Context, opts HTTPProbeOptions, obs *model.HT
 	obs.HTTPSReachable = true
 	obs.HTTPSProtocol = resp.Proto
 	obs.HTTPSStatusCode = resp.StatusCode
-	obs.ServerHeader = resp.Header.Get("Server")
-	obs.AltSvc = strings.Join(resp.Header.Values("Alt-Svc"), ", ")
+	obs.ServerHeader = netguard.ClampString(resp.Header.Get("Server"), 1024)
+	obs.AltSvc = netguard.ClampString(strings.Join(resp.Header.Values("Alt-Svc"), ", "), 4096)
 	obs.H3AdvertisedAltSvc, _ = ParseAltSvcHTTP3(obs.AltSvc)
 
 	obs.HSTS = ParseHSTSHeaders(resp.Header.Values("Strict-Transport-Security"))
+	obs.HSTS.RawHeader = netguard.ClampString(obs.HSTS.RawHeader, 4096)
 	obs.HPKP = ParseHPKPHeaders(
 		resp.Header.Values("Public-Key-Pins"),
 		resp.Header.Values("Public-Key-Pins-Report-Only"),
 	)
+	obs.HPKP.RawHeader = netguard.ClampString(obs.HPKP.RawHeader, 4096)
+	if len(obs.HPKP.PinsSHA256) > 32 {
+		obs.HPKP.PinsSHA256 = obs.HPKP.PinsSHA256[:32]
+	}
 
 	secHeaders := make(map[string]string)
 	for _, hName := range trackedSecurityHeaders {
 		if v := resp.Header.Get(hName); v != "" {
-			secHeaders[hName] = v
+			secHeaders[hName] = netguard.ClampString(v, 4096)
 		}
 	}
 	if len(secHeaders) > 0 {

@@ -13,6 +13,11 @@ if [[ $# -lt 1 ]]; then
   exit 1
 fi
 
+if [[ ! "${ORCHESTRATOR_URL}" =~ ^https?://[A-Za-z0-9._:\[\]-]+(/.*)?$ ]]; then
+  echo "error: invalid ORCHESTRATOR_URL" >&2
+  exit 1
+fi
+
 echo "==> Building static linux/arm64 netsec-agent binary..."
 make -C "${REPO_ROOT}" build-pi
 
@@ -25,18 +30,29 @@ for spec in "$@"; do
   if [[ "${vantage}" == "${host}" ]]; then
     vantage="${host#*@}"
   fi
+  if [[ ! "${vantage}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "error: invalid vantage label '${vantage}' (only [A-Za-z0-9._-] allowed)" >&2
+    exit 1
+  fi
+  if [[ "${NETSECOBS_TOKEN}" == *$'\n'* || "${NETSECOBS_TOKEN}" == *$'\r'* ]]; then
+    echo "error: NETSECOBS_TOKEN must not contain newline characters" >&2
+    exit 1
+  fi
 
   echo "==> Deploying to ${host} (vantage=${vantage})..."
   scp -q "${BIN_PATH}" "${host}:/tmp/netsec-agent.new"
   scp -q "${UNIT_PATH}" "${host}:/tmp/netsec-agent.service"
-  ssh "${host}" "sudo install -m 0755 /tmp/netsec-agent.new /usr/local/bin/netsec-agent && \
+  # Stream /etc/default/netsec-agent over stdin (mode 0600 root:root) to prevent remote shell injection and world-readable tokens.
+  printf 'ORCHESTRATOR_URL=%s\nVANTAGE_LABEL=%s\nNETSECOBS_TOKEN=%s\n' \
+    "${ORCHESTRATOR_URL}" "${vantage}" "${NETSECOBS_TOKEN}" | \
+  ssh "${host}" 'sudo install -m 0600 -o root -g root /dev/stdin /etc/default/netsec-agent && \
+    sudo install -m 0755 /tmp/netsec-agent.new /usr/local/bin/netsec-agent && \
     sudo install -m 0644 /tmp/netsec-agent.service /etc/systemd/system/netsec-agent.service && \
-    printf 'ORCHESTRATOR_URL=%s\nVANTAGE_LABEL=%s\nNETSECOBS_TOKEN=%s\n' '${ORCHESTRATOR_URL}' '${vantage}' '${NETSECOBS_TOKEN}' | sudo tee /etc/default/netsec-agent >/dev/null && \
     rm -f /tmp/netsec-agent.new /tmp/netsec-agent.service && \
     sudo systemctl daemon-reload && \
     sudo systemctl enable --now netsec-agent && \
     sudo systemctl restart netsec-agent && \
-    sudo systemctl --no-pager --full status netsec-agent | head -n 15"
+    sudo systemctl --no-pager --full status netsec-agent | head -n 15'
 done
 
 echo "==> Fleet rollout complete."

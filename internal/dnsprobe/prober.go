@@ -19,6 +19,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/jvehent/netsec-observatory/internal/model"
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 )
 
 // Options configures the security DNS resolver.
@@ -30,6 +31,8 @@ type Options struct {
 	Timeout time.Duration
 	// AllowPrivateIPs disables RFC1918/loopback/link-local bogon filtering (strictly for local testing).
 	AllowPrivateIPs bool
+	// ExcludedCIDRs lists operator do-not-scan IP prefixes blocked right at DNS resolution.
+	ExcludedCIDRs []netip.Prefix
 	// Port is the target service port used when constructing _<port>._tcp.<host> TLSA/HTTPS service queries (default 443).
 	Port int
 }
@@ -81,12 +84,16 @@ func (p *Prober) Probe(ctx context.Context, host string) (*model.DNSObservation,
 		ResolversUsed: append([]string(nil), p.resolvers...),
 	}
 
-	// If target is already an IP literal, validate bogon policy and return directly without DNS queries.
+	// If target is already an IP literal, validate bogon/exclusion policy and return directly without DNS queries.
 	if addr, err := netip.ParseAddr(cleanHost); err == nil {
 		addr = addr.Unmap()
 		if !p.opts.AllowPrivateIPs && IsBogonOrPrivateIP(addr) {
 			obs.FilteredBogonIPs = append(obs.FilteredBogonIPs, addr.String())
 			return obs, fmt.Errorf("dnsprobe: refusing private/bogon IP target %s", addr.String())
+		}
+		if p.isExcludedCIDR(addr) {
+			obs.FilteredBogonIPs = append(obs.FilteredBogonIPs, addr.String())
+			return obs, fmt.Errorf("dnsprobe: target IP %s is excluded by do-not-scan CIDR policy", addr.String())
 		}
 		if addr.Is4() {
 			obs.IPv4 = []string{addr.String()}
@@ -94,6 +101,13 @@ func (p *Prober) Probe(ctx context.Context, host string) (*model.DNSObservation,
 			obs.IPv6 = []string{addr.String()}
 		}
 		return obs, nil
+	}
+
+	if err := netguard.ValidateHostname(cleanHost); err != nil {
+		return obs, fmt.Errorf("dnsprobe: invalid target hostname %q: %w", cleanHost, err)
+	}
+	if !p.opts.AllowPrivateIPs && netguard.IsNonPublicSpecialDomain(cleanHost) {
+		return obs, fmt.Errorf("dnsprobe: refusing non-public/special-use domain %q", cleanHost)
 	}
 
 	fqdn := dns.Fqdn(cleanHost)
@@ -237,8 +251,18 @@ func (p *Prober) Probe(ctx context.Context, host string) (*model.DNSObservation,
 	return obs, nil
 }
 
+func (p *Prober) isExcludedCIDR(addr netip.Addr) bool {
+	u := addr.Unmap()
+	for _, pfx := range p.opts.ExcludedCIDRs {
+		if pfx.Contains(u) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Prober) recordIP(obs *model.DNSObservation, addr netip.Addr) {
-	if !p.opts.AllowPrivateIPs && IsBogonOrPrivateIP(addr) {
+	if (!p.opts.AllowPrivateIPs && IsBogonOrPrivateIP(addr)) || p.isExcludedCIDR(addr) {
 		s := addr.String()
 		if !slices.Contains(obs.FilteredBogonIPs, s) {
 			obs.FilteredBogonIPs = append(obs.FilteredBogonIPs, s)
@@ -257,10 +281,20 @@ func (p *Prober) recordIP(obs *model.DNSObservation, addr netip.Addr) {
 	}
 }
 
+const maxCAAWalkQueries = 6
+
 func (p *Prober) findCAAWalk(ctx context.Context, cleanHost string) ([]model.CAARecord, string) {
 	labels := strings.Split(cleanHost, ".")
+	// Cap upward CAA walk to at most maxCAAWalkQueries queries so deeply nested hostnames
+	// (up to 127 DNS labels) cannot trigger 126x DNS query amplification.
+	var candidates []string
 	for i := 0; i < len(labels)-1; i++ {
-		candidate := strings.Join(labels[i:], ".")
+		if len(candidates) >= maxCAAWalkQueries-2 && i < len(labels)-3 {
+			continue
+		}
+		candidates = append(candidates, strings.Join(labels[i:], "."))
+	}
+	for _, candidate := range candidates {
 		msg, err := p.query(ctx, dns.Fqdn(candidate), dns.TypeCAA)
 		if err != nil || msg == nil {
 			continue
@@ -272,7 +306,7 @@ func (p *Prober) findCAAWalk(ctx context.Context, cleanHost string) ([]model.CAA
 					MatchedDomain: candidate,
 					Flag:          caa.Flag,
 					Tag:           strings.ToLower(caa.Tag),
-					Value:         caa.Value,
+					Value:         netguard.ClampString(caa.Value, 1024),
 				})
 			}
 		}
@@ -402,48 +436,11 @@ func (p *Prober) query(ctx context.Context, fqdn string, qtype uint16) (*dns.Msg
 	return nil, lastErr
 }
 
-// IsBogonOrPrivateIP returns true if addr is loopback, RFC1918 private, CGNAT (100.64/10),
-// link-local, multicast, unspecified, documentation, or IPv6 ULA—protecting remote Raspberry Pi
-// agents on home networks from DNS-rebinding attacks targeting LAN devices.
-var bogonPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT / Tailscale tailnet range!
-	netip.MustParsePrefix("127.0.0.0/8"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("224.0.0.0/4"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("::/128"),
-	netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("100::/64"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("fc00::/7"),  // IPv6 ULA (includes Tailscale fd7a:115c:a1e0::/48!)
-	netip.MustParsePrefix("fe80::/10"), // IPv6 link-local
-	netip.MustParsePrefix("ff00::/8"),
-}
-
+// IsBogonOrPrivateIP returns true if addr is loopback, RFC1918 private, CGNAT/Tailscale (100.64/10),
+// link-local/cloud-metadata, multicast, unspecified, documentation, NAT64/6to4/Teredo, or IPv6 ULA—protecting
+// scanner hosts and remote Raspberry Pi agents from SSRF and DNS-rebinding attacks.
 func IsBogonOrPrivateIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	unmapped := addr.Unmap()
-	if unmapped.IsLoopback() || unmapped.IsPrivate() || unmapped.IsLinkLocalUnicast() ||
-		unmapped.IsLinkLocalMulticast() || unmapped.IsMulticast() || unmapped.IsUnspecified() {
-		return true
-	}
-	for _, pfx := range bogonPrefixes {
-		if pfx.Contains(unmapped) {
-			return true
-		}
-	}
-	return false
+	return netguard.IsBogonOrPrivateIP(addr)
 }
 
 func loadSystemResolvers() []string {

@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/jvehent/netsec-observatory/internal/iana"
 	"github.com/jvehent/netsec-observatory/internal/model"
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 )
 
 // DialFunc establishes a raw TCP (or custom in-memory pipe) connection to addr.
@@ -26,6 +28,8 @@ type Options struct {
 	ProbeSigAlgs     bool
 	ProbeIntolerance bool
 	FastSurveyMode   bool // High-throughput Internet survey mode: full protocol/PQC/top-cipher/vuln coverage in ~10 probes
+	EnforcePublicIPs bool // Enforce socket-level bogon/private IP blocking right before connect(2)
+	ExcludedCIDRs    []netip.Prefix
 	Dial             DialFunc
 }
 
@@ -301,7 +305,7 @@ func (s *Scanner) dial(ctx context.Context, addr string) (net.Conn, error) {
 	if s.opts.Dial != nil {
 		conn, err = s.opts.Dial(dialCtx, "tcp", addr)
 	} else {
-		var d net.Dialer
+		d := netguard.NewDialer(s.opts.ConnectTimeout, !s.opts.EnforcePublicIPs, s.opts.ExcludedCIDRs)
 		conn, err = d.DialContext(dialCtx, "tcp", addr)
 	}
 	if !s.tcpChecked {

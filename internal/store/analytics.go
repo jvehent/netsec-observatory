@@ -9,20 +9,30 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/jvehent/netsec-observatory/internal/model"
 )
 
-// QueryTable holds tabular columns and stringified rows returned by `ExecuteQuery`.
-type QueryTable struct {
-	Columns []string   `json:"columns"`
-	Rows    [][]string `json:"rows"`
+func escapeSQLiteLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
-// OpenAttachedReader opens a read-only SQLite connection to the selected `scans_<shardKey>.db`
-// (or `:memory:` if no scans shard exists yet) with `pki.db` attached as `pki` and `state.db` attached as `state`.
+// OpenAttachedReader opens a strictly read-only (`query_only=ON`) SQLite connection to the selected
+// `scans_<shardKey>.db` (or `:memory:` if no scans shard exists yet) with `pki.db` attached as `pki`
+// and `state.db` attached as `state`. Rejects invalid or non-existent shard keys to prevent path traversal
+// and arbitrary `.db` file creation.
 func (m *Manager) OpenAttachedReader(shardKey string) (*sql.DB, error) {
+	shardKey = strings.TrimSpace(shardKey)
 	keys := m.ListShardKeys()
 	mainPath := ":memory:"
 	if shardKey != "" {
+		if err := ValidateShardKey(shardKey); err != nil {
+			return nil, err
+		}
+		if !m.HasShard(shardKey) {
+			return nil, fmt.Errorf("shard %q does not exist", shardKey)
+		}
 		mainPath = m.ShardPath(shardKey)
 	} else if len(keys) > 0 {
 		mainPath = m.ShardPath(keys[len(keys)-1])
@@ -52,7 +62,18 @@ func (m *Manager) OpenAttachedReader(shardKey string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("attach state.db: %w", err)
 	}
+	// Enforce read-only execution across main, pki, and state databases!
+	if _, err := db.Exec("PRAGMA query_only = ON;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("set query_only: %w", err)
+	}
 	return db, nil
+}
+
+// QueryTable holds tabular columns and stringified rows returned by `ExecuteQuery`.
+type QueryTable struct {
+	Columns []string   `json:"columns"`
+	Rows    [][]string `json:"rows"`
 }
 
 // ExecuteQuery executes an arbitrary read query with `pki` and `state` attached and returns tabular results.
@@ -113,13 +134,13 @@ type CertPathEdge struct {
 
 // TraceCertPaths runs a recursive CTE upward from certSHA256 (prefix or full hex) across `cert_edges` in `pki.db`.
 func (m *Manager) TraceCertPaths(ctx context.Context, certSHA256Prefix string) ([]CertPathEdge, error) {
-	prefix := strings.ToLower(strings.TrimSpace(certSHA256Prefix)) + "%"
+	prefix := escapeSQLiteLike(strings.ToLower(strings.TrimSpace(certSHA256Prefix))) + "%"
 	rows, err := m.pkiDB.reader.QueryContext(ctx, `
 		WITH RECURSIVE upward(depth, child_id, parent_id, visited) AS (
 			SELECT 1, e.child_cert_id, e.parent_cert_id, printf(',%d,%d,', e.child_cert_id, e.parent_cert_id)
 			FROM cert_edges e
 			JOIN certificates c ON c.id = e.child_cert_id
-			WHERE c.sha256 LIKE ?
+			WHERE c.sha256 LIKE ? ESCAPE '\'
 			UNION ALL
 			SELECT u.depth + 1, e.child_cert_id, e.parent_cert_id, u.visited || printf('%d,', e.parent_cert_id)
 			FROM upward u
@@ -167,14 +188,14 @@ func (m *Manager) ComputeIssuerEECounts(ctx context.Context, caSHA256Prefix stri
 	}
 	filter := "%"
 	if strings.TrimSpace(caSHA256Prefix) != "" {
-		filter = strings.ToLower(strings.TrimSpace(caSHA256Prefix)) + "%"
+		filter = escapeSQLiteLike(strings.ToLower(strings.TrimSpace(caSHA256Prefix))) + "%"
 	}
 	rows, err := m.pkiDB.reader.QueryContext(ctx, `
 		WITH RECURSIVE downward(root_ca_id, current_id, depth, visited) AS (
 			SELECT c.id, c.id, 0, printf(',%d,', c.id)
 			FROM certificates c
 			WHERE (c.is_ca = 1 OR c.id IN (SELECT parent_cert_id FROM cert_edges))
-			  AND c.sha256 LIKE ?
+			  AND c.sha256 LIKE ? ESCAPE '\'
 			UNION ALL
 			SELECT d.root_ca_id, e.child_cert_id, d.depth + 1, d.visited || printf('%d,', e.child_cert_id)
 			FROM downward d
@@ -223,13 +244,16 @@ type RawChainRecord struct {
 // GetRawChain looks up a verbatim raw chain by `chain_sha256` prefix or domain name.
 func (m *Manager) GetRawChain(ctx context.Context, query string, shardKey string) (*RawChainRecord, error) {
 	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, fmt.Errorf("empty chain query")
+	}
 	var rec RawChainRecord
 	err := m.pkiDB.reader.QueryRowContext(ctx, `
 		SELECT id, chain_sha256, cert_count, raw_chain_pem, raw_wire_cert_msg, first_seen, last_seen
 		FROM certificate_chains
-		WHERE chain_sha256 LIKE ?
+		WHERE chain_sha256 LIKE ? ESCAPE '\'
 		LIMIT 1
-	`, strings.ToLower(q)+"%").Scan(
+	`, escapeSQLiteLike(strings.ToLower(q))+"%").Scan(
 		&rec.ID, &rec.ChainSHA256, &rec.CertCount, &rec.RawChainPEM, &rec.RawWireCertMsg, &rec.FirstSeen, &rec.LastSeen,
 	)
 	if err == nil {
@@ -300,6 +324,9 @@ func (m *Manager) ExportRawChains(ctx context.Context, destPath string, limit in
 				_ = zw.Close()
 				return count, err
 			}
+			if !model.IsValidSHA256Hex(sha) {
+				continue
+			}
 			pemBytes := []byte(pemStr)
 			if err := tw.WriteHeader(&tar.Header{Name: sha + ".pem", Mode: 0644, Size: int64(len(pemBytes))}); err != nil {
 				return count, err
@@ -334,6 +361,9 @@ func (m *Manager) ExportRawChains(ctx context.Context, destPath string, limit in
 		var wire []byte
 		if err := rows.Scan(&sha, &pemStr, &wire); err != nil {
 			return count, err
+		}
+		if !model.IsValidSHA256Hex(sha) {
+			continue
 		}
 		if err := os.WriteFile(filepath.Join(destPath, sha+".pem"), []byte(pemStr), 0644); err != nil {
 			return count, err

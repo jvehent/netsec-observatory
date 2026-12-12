@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 )
 
 // ReportSection holds a titled statistical query result inside a research report.
@@ -40,7 +42,11 @@ func FormatReport(doc *ReportDocument, format string) (string, error) {
 			_ = cw.Write([]string{"# " + sec.Title})
 			_ = cw.Write(sec.Columns)
 			for _, r := range sec.Rows {
-				_ = cw.Write(r)
+				clean := make([]string, len(r))
+				for i, cell := range r {
+					clean[i] = sanitizeCSVCell(cell)
+				}
+				_ = cw.Write(clean)
 			}
 		}
 		cw.Flush()
@@ -80,12 +86,26 @@ func renderMarkdownTable(cols []string, rows [][]string) string {
 		escaped := make([]string, len(cols))
 		for i := range cols {
 			if i < len(r) {
-				escaped[i] = strings.ReplaceAll(strings.ReplaceAll(r[i], "|", "\\|"), "\n", " ")
+				cell := netguard.SanitizeTerminal(r[i])
+				escaped[i] = strings.ReplaceAll(strings.ReplaceAll(cell, "|", "\\|"), "\n", " ")
 			}
 		}
 		sb.WriteString("| " + strings.Join(escaped, " | ") + " |\n")
 	}
 	return sb.String()
+}
+
+// sanitizeCSVCell strips terminal control characters and prefixes spreadsheet-formula triggers
+// ('=', '+', '@', '\t', '\r') on non-numeric untrusted strings to prevent CSV formula injection.
+func sanitizeCSVCell(s string) string {
+	clean := netguard.SanitizeTerminal(s)
+	if len(clean) > 0 {
+		switch clean[0] {
+		case '=', '+', '@':
+			return "'" + clean
+		}
+	}
+	return clean
 }
 
 // GenerateReport runs canned statistical queries across `scans_<shardKey>.db` + `pki.db`.

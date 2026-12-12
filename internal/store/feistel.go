@@ -9,6 +9,8 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 )
 
 // DomainTarget represents a single domain (and optional rank/port) loaded into a scan campaign.
@@ -116,13 +118,20 @@ func ParseDomainList(r io.Reader, defaultPort int, maxDomains int) ([]DomainTarg
 
 		host := rawTarget
 		port := defaultPort
-		if colon := strings.LastIndexByte(rawTarget, ':'); colon > 0 && !strings.Contains(rawTarget, "]") {
-			if p, err := strconv.Atoi(rawTarget[colon+1:]); err == nil && p > 0 && p <= 65535 {
-				host = rawTarget[:colon]
-				port = p
+		hasExplicitPort := false
+		if colon := strings.LastIndexByte(rawTarget, ':'); colon > 0 && !strings.Contains(rawTarget, "]") && strings.Count(rawTarget, ":") == 1 {
+			p, err := strconv.Atoi(rawTarget[colon+1:])
+			if err != nil || p <= 0 || p > 65535 {
+				continue
 			}
+			host = rawTarget[:colon]
+			port = p
+			hasExplicitPort = true
 		}
-		if host == "" || strings.ContainsAny(host, " \t\"'<>") {
+		if host == "" || netguard.ValidateHostname(host) != nil || netguard.IsNonPublicSpecialDomain(host) {
+			continue
+		}
+		if hasExplicitPort && !netguard.IsAllowedBulkTargetPort(port) {
 			continue
 		}
 

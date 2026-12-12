@@ -19,6 +19,7 @@ Produces:
 import argparse
 import glob
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -32,19 +33,32 @@ def find_latest_shard(data_dir: str) -> str:
     return shards[-1]
 
 
+def _sql_quote(s: str) -> str:
+    return s.replace("'", "''")
+
+
 def build_export_sql(shard_db: str, pki_db: str, state_db: str, data_out: str, tmp_dir: str, camp_filter: str, mem_limit: str, threads: int) -> str:
+    if camp_filter and not re.fullmatch(r"\d+(?:,\s*\d+)*", camp_filter):
+        raise ValueError(f"invalid --campaigns filter {camp_filter!r}: expected comma-separated integers")
+    if not re.fullmatch(r"\d+\s*(?:MB|GB|KB|MiB|GiB)", mem_limit, flags=re.IGNORECASE):
+        raise ValueError(f"invalid --memory-limit {mem_limit!r}")
     where_camp = f"WHERE campaign_id IN ({camp_filter})" if camp_filter else ""
+    shard_q = _sql_quote(shard_db)
+    pki_q = _sql_quote(pki_db)
+    state_q = _sql_quote(state_db)
+    out_q = _sql_quote(data_out)
+    tmp_q = _sql_quote(tmp_dir)
     return f"""
 INSTALL sqlite;
 LOAD sqlite;
-SET memory_limit = '{mem_limit}';
-SET threads = {threads};
-SET temp_directory = '{tmp_dir}';
+SET memory_limit = '{_sql_quote(mem_limit)}';
+SET threads = {int(threads)};
+SET temp_directory = '{tmp_q}';
 SET preserve_insertion_order = false;
 
-ATTACH '{shard_db}' AS scans_db (TYPE SQLITE, READ_ONLY);
-ATTACH '{pki_db}'   AS pki_db   (TYPE SQLITE, READ_ONLY);
-ATTACH '{state_db}' AS state_db (TYPE SQLITE, READ_ONLY);
+ATTACH '{shard_q}' AS scans_db (TYPE SQLITE, READ_ONLY);
+ATTACH '{pki_q}'   AS pki_db   (TYPE SQLITE, READ_ONLY);
+ATTACH '{state_q}' AS state_db (TYPE SQLITE, READ_ONLY);
 
 -- 1. Build canonical deduplicated domain mapping (internal scan_id -> public 1..N domain_id)
 CREATE TEMP TABLE job_errors AS
@@ -258,7 +272,7 @@ COPY (
   FROM canonical_scans d
   LEFT JOIN certs_meta c ON c.internal_cert_id = d.primary_cert_id
   ORDER BY d.domain_id ASC
-) TO '{data_out}/domains.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
+) TO '{out_q}/domains.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
 
 -- 2/7: Export certificates.parquet
 SELECT 'Exporting certificates.parquet...' AS step;
@@ -271,7 +285,7 @@ COPY (
     sct_embedded_count, zlint_errors_count, zlint_warnings_count, first_seen, last_seen
   FROM certs_meta
   ORDER BY is_ca DESC, issuer_org ASC, cert_sha256 ASC
-) TO '{data_out}/certificates.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
+) TO '{out_q}/certificates.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
 
 -- 3/7: Export cert_sans.parquet (keyed by cert_sha256)
 SELECT 'Exporting cert_sans.parquet...' AS step;
@@ -284,7 +298,7 @@ COPY (
   FROM pki_db.cert_sans s
   JOIN certs_meta c ON c.internal_cert_id = s.cert_id
   ORDER BY s.reversed_dns ASC
-) TO '{data_out}/cert_sans.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 150000);
+) TO '{out_q}/cert_sans.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 150000);
 
 -- 4/7: Export cert_scts.parquet (keyed by cert_sha256, pre-joined with Static CT tiled flag)
 SELECT 'Exporting cert_scts.parquet...' AS step;
@@ -302,7 +316,7 @@ COPY (
   FROM pki_db.cert_scts s
   JOIN certs_meta c ON c.internal_cert_id = s.cert_id
   LEFT JOIN pki_db.ct_logs l ON l.log_id_hex = s.log_id_hex
-) TO '{data_out}/cert_scts.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 150000);
+) TO '{out_q}/cert_scts.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 150000);
 
 -- Create compact scan_id -> domain_id map for fast streaming joins of scan child tables
 CREATE TEMP TABLE scan_id_map AS
@@ -326,7 +340,7 @@ COPY (
   FROM scans_db.scan_groups g
   JOIN scan_id_map m ON m.internal_scan_id = g.scan_id
   ORDER BY m.domain_id ASC, g.priority ASC
-) TO '{data_out}/scan_groups.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 150000);
+) TO '{out_q}/scan_groups.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 150000);
 
 -- 6/7: Export scan_ciphers.parquet
 SELECT 'Exporting scan_ciphers.parquet...' AS step;
@@ -345,7 +359,7 @@ COPY (
   FROM scans_db.scan_ciphers c
   JOIN scan_id_map m ON m.internal_scan_id = c.scan_id
   ORDER BY m.domain_id ASC, c.priority ASC
-) TO '{data_out}/scan_ciphers.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 250000);
+) TO '{out_q}/scan_ciphers.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 250000);
 
 -- 7/7: Export scan_findings.parquet
 SELECT 'Exporting scan_findings.parquet...' AS step;
@@ -359,16 +373,16 @@ COPY (
   FROM scans_db.scan_findings f
   JOIN scan_id_map m ON m.internal_scan_id = f.scan_id
   ORDER BY m.domain_id ASC
-) TO '{data_out}/scan_findings.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 150000);
+) TO '{out_q}/scan_findings.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 150000);
 
 -- Summary verification counts
-SELECT 'domains' AS table_name, COUNT(*) AS rows FROM read_parquet('{data_out}/domains.parquet')
-UNION ALL SELECT 'certificates', COUNT(*) FROM read_parquet('{data_out}/certificates.parquet')
-UNION ALL SELECT 'cert_sans', COUNT(*) FROM read_parquet('{data_out}/cert_sans.parquet')
-UNION ALL SELECT 'cert_scts', COUNT(*) FROM read_parquet('{data_out}/cert_scts.parquet')
-UNION ALL SELECT 'scan_groups', COUNT(*) FROM read_parquet('{data_out}/scan_groups.parquet')
-UNION ALL SELECT 'scan_ciphers', COUNT(*) FROM read_parquet('{data_out}/scan_ciphers.parquet')
-UNION ALL SELECT 'scan_findings', COUNT(*) FROM read_parquet('{data_out}/scan_findings.parquet');
+SELECT 'domains' AS table_name, COUNT(*) AS rows FROM read_parquet('{out_q}/domains.parquet')
+UNION ALL SELECT 'certificates', COUNT(*) FROM read_parquet('{out_q}/certificates.parquet')
+UNION ALL SELECT 'cert_sans', COUNT(*) FROM read_parquet('{out_q}/cert_sans.parquet')
+UNION ALL SELECT 'cert_scts', COUNT(*) FROM read_parquet('{out_q}/cert_scts.parquet')
+UNION ALL SELECT 'scan_groups', COUNT(*) FROM read_parquet('{out_q}/scan_groups.parquet')
+UNION ALL SELECT 'scan_ciphers', COUNT(*) FROM read_parquet('{out_q}/scan_ciphers.parquet')
+UNION ALL SELECT 'scan_findings', COUNT(*) FROM read_parquet('{out_q}/scan_findings.parquet');
 """
 
 

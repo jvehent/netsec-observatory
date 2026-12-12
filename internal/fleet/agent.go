@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -42,9 +43,10 @@ type AgentConfig struct {
 	HTTPPort         int
 	UserAgent        string
 
-	MaxTargetsPerSec float64
-	MaxMbps          float64
-	PerIPMinGap      time.Duration
+	MaxTargetsPerSec   float64
+	MaxMbps            float64
+	PerIPMinGap        time.Duration
+	PerIPMaxConcurrent int // Max concurrent scans to a single destination IP (defaults to 2 on public Internet scans)
 
 	HTTPClient *http.Client
 	Quiet      bool
@@ -79,6 +81,10 @@ type Agent struct {
 	targetTB   *TokenBucket
 	bytesTB    *TokenBucket
 	ipCoord    *HostRateCoordinator
+
+	optOutMu        sync.RWMutex
+	excludedDomains []string
+	excludedCIDRs   []netip.Prefix
 
 	completedCount atomic.Int64
 	failedCount    atomic.Int64
@@ -135,13 +141,26 @@ func NewAgent(cfg AgentConfig) *Agent {
 		bytesTB = NewTokenBucket(bytesPerSec, bytesPerSec*2)
 	}
 
+	perIPGap := cfg.PerIPMinGap
+	perIPMaxConc := cfg.PerIPMaxConcurrent
+	if !cfg.AllowPrivateIPs {
+		// By default on public Internet scans, protect co-hosted origin servers from connection storms
+		// even when hundreds of SAN subdomains in a campaign resolve to the same small origin IP!
+		if perIPGap == 0 {
+			perIPGap = 150 * time.Millisecond
+		}
+		if perIPMaxConc == 0 {
+			perIPMaxConc = 2
+		}
+	}
+
 	return &Agent{
 		cfg:        cfg,
 		hostname:   host,
 		httpClient: hc,
 		targetTB:   targetTB,
 		bytesTB:    bytesTB,
-		ipCoord:    NewHostRateCoordinator(cfg.PerIPMinGap),
+		ipCoord:    NewHostRateCoordinatorWithConcurrency(perIPGap, perIPMaxConc),
 	}
 }
 
@@ -257,6 +276,11 @@ func (a *Agent) workerLoop(ctx context.Context, jobCh <-chan store.LeasedJob, re
 			}
 		}
 
+		a.optOutMu.RLock()
+		exDoms := a.excludedDomains
+		exCIDRs := a.excludedCIDRs
+		a.optOutMu.RUnlock()
+
 		scanOpts := tlshandshake.DefaultScanOptions()
 		scanOpts.ScanProfile = job.ScanProfile
 		if scanOpts.ScanProfile == "" {
@@ -267,6 +291,11 @@ func (a *Agent) workerLoop(ctx context.Context, jobCh <-chan store.LeasedJob, re
 		scanOpts.QUICTimeout = a.cfg.QUICTimeout
 		scanOpts.DNSResolvers = a.cfg.DNSResolvers
 		scanOpts.AllowPrivateIPs = a.cfg.AllowPrivateIPs
+		scanOpts.ExcludedDomains = exDoms
+		scanOpts.ExcludedCIDRs = exCIDRs
+		if a.ipCoord != nil {
+			scanOpts.AcquireTargetIP = a.ipCoord.AcquireIP
+		}
 		scanOpts.DisableQUIC = a.cfg.DisableQUIC
 		scanOpts.DisableHTTP = a.cfg.DisableHTTP
 		scanOpts.HTTPPort = a.cfg.HTTPPort
@@ -288,10 +317,6 @@ func (a *Agent) workerLoop(ctx context.Context, jobCh <-chan store.LeasedJob, re
 		engine := tlshandshake.NewEngine(scanOpts)
 		obs, err := engine.Scan(jobCtx, target)
 		cancel()
-
-		if obs != nil && len(obs.Endpoints) > 0 && a.ipCoord != nil {
-			_ = a.ipCoord.WaitIP(ctx, obs.Endpoints[0].IP)
-		}
 
 		item := store.SubmittedItem{
 			JobID:      job.JobID,
@@ -416,6 +441,16 @@ func (a *Agent) leaseBatch(ctx context.Context) ([]store.LeasedJob, error) {
 	if err := DecodeJSONBody(resp.Header, resp.Body, 32*1024*1024, &lr); err != nil {
 		return nil, err
 	}
+	var parsedCIDRs []netip.Prefix
+	for _, raw := range lr.ExcludedCIDRs {
+		if pfx, pErr := netip.ParsePrefix(raw); pErr == nil {
+			parsedCIDRs = append(parsedCIDRs, pfx)
+		}
+	}
+	a.optOutMu.Lock()
+	a.excludedDomains = append([]string(nil), lr.ExcludedDomains...)
+	a.excludedCIDRs = parsedCIDRs
+	a.optOutMu.Unlock()
 	return lr.Jobs, nil
 }
 

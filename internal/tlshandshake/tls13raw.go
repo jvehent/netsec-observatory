@@ -339,8 +339,9 @@ func parseTLS13CertificateMessage(body []byte, res *TLS13RawResult) {
 	if end > len(body) {
 		end = len(body)
 	}
+	const maxTLS13WireCerts = 32
 	isFirst := true
-	for idx+3 <= end {
+	for idx+3 <= end && len(res.CertsDER) < maxTLS13WireCerts {
 		certLen := (int(body[idx]) << 16) | (int(body[idx+1]) << 8) | int(body[idx+2])
 		idx += 3
 		if certLen <= 0 || idx+certLen+2 > end {

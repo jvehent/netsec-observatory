@@ -78,17 +78,10 @@ type RawCertChain struct {
 	RawSCTExtension []byte `json:"raw_sct_extension,omitempty"`
 }
 
-// NewRawCertChain constructs a content-addressed RawCertChain from raw wire bytes and ordered DER certificates.
-func NewRawCertChain(proto ProtocolVersion, persona string, wireMsg []byte, certsDER [][]byte, ocspStaple, sctExt []byte) RawCertChain {
-	var pemBuf strings.Builder
-	for _, der := range certsDER {
-		_ = pem.Encode(&pemBuf, &pem.Block{
-			Type:  "CERTIFICATE",
-			Bytes: der,
-		})
-	}
-	pemStr := pemBuf.String()
-
+// ComputeChainSHA256 computes the canonical content-addressed lowercase SHA-256 hex digest
+// over ordered DER certificates (length-prefixed to prevent concatenation collisions), falling
+// back to wireMsg only when certsDER is empty.
+func ComputeChainSHA256(certsDER [][]byte, wireMsg []byte) string {
 	hasher := sha256.New()
 	if len(certsDER) > 0 {
 		var lenBuf [4]byte
@@ -103,7 +96,37 @@ func NewRawCertChain(proto ProtocolVersion, persona string, wireMsg []byte, cert
 	} else {
 		hasher.Write(wireMsg)
 	}
-	sum := hex.EncodeToString(hasher.Sum(nil))
+	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+// IsValidSHA256Hex returns true iff s is a 64-character lowercase hexadecimal SHA-256 digest.
+func IsValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// NewRawCertChain constructs a content-addressed RawCertChain from raw wire bytes and ordered DER certificates.
+func NewRawCertChain(proto ProtocolVersion, persona string, wireMsg []byte, certsDER [][]byte, ocspStaple, sctExt []byte) RawCertChain {
+	if len(certsDER) > 32 {
+		certsDER = certsDER[:32]
+	}
+	var pemBuf strings.Builder
+	for _, der := range certsDER {
+		_ = pem.Encode(&pemBuf, &pem.Block{
+			Type:  "CERTIFICATE",
+			Bytes: der,
+		})
+	}
+	pemStr := pemBuf.String()
+	sum := ComputeChainSHA256(certsDER, wireMsg)
 
 	return RawCertChain{
 		ChainSHA256:     sum,

@@ -29,10 +29,12 @@ type LeaseRequest struct {
 	Limit        int    `json:"limit"`
 }
 
-// LeaseResponse returns leased scan jobs to a `netsec-agent`.
+// LeaseResponse returns leased scan jobs (plus active opt-out rules) to a `netsec-agent`.
 type LeaseResponse struct {
-	Jobs       []store.LeasedJob `json:"jobs"`
-	ServerTime time.Time         `json:"server_time"`
+	Jobs            []store.LeasedJob `json:"jobs"`
+	ExcludedDomains []string          `json:"excluded_domains,omitempty"`
+	ExcludedCIDRs   []string          `json:"excluded_cidrs,omitempty"`
+	ServerTime      time.Time         `json:"server_time"`
 }
 
 // SubmitRequest uploads a batch of completed or failed scan observations (`Content-Encoding: zstd` supported).
@@ -60,7 +62,7 @@ var (
 func initZstd() {
 	zstdOnce.Do(func() {
 		zEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
-		zDec, _ = zstd.NewReader(nil)
+		zDec, _ = zstd.NewReader(nil, zstd.WithDecoderMaxMemory(128*1024*1024))
 	})
 }
 
@@ -74,21 +76,42 @@ func EncodeZstdJSON(v any) ([]byte, error) {
 	return zEnc.EncodeAll(raw, make([]byte, 0, len(raw)/3)), nil
 }
 
-// DecodeJSONBody decodes an HTTP request or response body, transparently decompressing `Content-Encoding: zstd`.
+// DecodeJSONBody decodes an HTTP request or response body, transparently decompressing `Content-Encoding: zstd`
+// while enforcing strict upper bounds on BOTH compressed input bytes and decompressed output bytes to prevent
+// silent JSON truncation and Zstd decompression-bomb OOM attacks.
 func DecodeJSONBody(headers http.Header, body io.Reader, maxBytes int64, dst any) error {
 	initZstd()
 	if maxBytes <= 0 {
 		maxBytes = 64 * 1024 * 1024
 	}
-	raw, err := io.ReadAll(io.LimitReader(body, maxBytes))
+	raw, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
 	if err != nil {
 		return err
 	}
+	if int64(len(raw)) > maxBytes {
+		return fmt.Errorf("request body exceeds %d byte limit", maxBytes)
+	}
 	if strings.EqualFold(strings.TrimSpace(headers.Get("Content-Encoding")), "zstd") {
-		raw, err = zDec.DecodeAll(raw, nil)
-		if err != nil {
-			return fmt.Errorf("zstd decode failed: %w", err)
+		maxDecompressed := maxBytes * 4
+		if maxDecompressed < 16*1024*1024 {
+			maxDecompressed = 16 * 1024 * 1024
 		}
+		if maxDecompressed > 256*1024*1024 {
+			maxDecompressed = 256 * 1024 * 1024
+		}
+		zr, zErr := zstd.NewReader(bytes.NewReader(raw), zstd.WithDecoderMaxMemory(128*1024*1024))
+		if zErr != nil {
+			return fmt.Errorf("zstd init failed: %w", zErr)
+		}
+		decompressed, rErr := io.ReadAll(io.LimitReader(zr, maxDecompressed+1))
+		zr.Close()
+		if rErr != nil {
+			return fmt.Errorf("zstd decode failed: %w", rErr)
+		}
+		if int64(len(decompressed)) > maxDecompressed {
+			return fmt.Errorf("zstd decompressed payload exceeds %d byte limit", maxDecompressed)
+		}
+		raw = decompressed
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	return dec.Decode(dst)

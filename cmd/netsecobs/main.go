@@ -6,6 +6,8 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -115,6 +117,7 @@ func runScanCmd(args []string) int {
 		refsDir       string
 		assertProfile string
 		scanProfile   string
+		excludeCIDRs  string
 		noColor       bool
 	)
 
@@ -135,6 +138,7 @@ func runScanCmd(args []string) int {
 	fs.StringVar(&refsDir, "refs-dir", "", "Optional directory of synced WebPKI reference feeds (defaults to embedded snapshot)")
 	fs.StringVar(&assertProfile, "assert", "", "Assert security policy profile (modern|intermediate|old|pqc-hybrid|cnsa2|trusted); exits 2 on violation")
 	fs.StringVar(&scanProfile, "profile", "exhaustive", "Scan depth profile (exhaustive | standard | fast)")
+	fs.StringVar(&excludeCIDRs, "exclude-cidrs", "", "Optional comma-separated do-not-scan CIDRs")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI terminal colors")
 
 	reordered := reorderFlagsFirst(args, map[string]bool{
@@ -145,6 +149,7 @@ func runScanCmd(args []string) int {
 		"-refs-dir": true, "--refs-dir": true,
 		"-assert": true, "--assert": true,
 		"-profile": true, "--profile": true,
+		"-exclude-cidrs": true, "--exclude-cidrs": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		if err == flag.ErrHelp {
@@ -181,6 +186,21 @@ func runScanCmd(args []string) int {
 	opts.HTTPPort = httpPort
 	opts.AllowPrivateIPs = allowPrivate
 	opts.RefsDir = refsDir
+
+	if excludeCIDRs != "" {
+		for _, raw := range strings.Split(excludeCIDRs, ",") {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			pfx, pErr := netip.ParsePrefix(raw)
+			if pErr != nil {
+				fmt.Fprintf(os.Stderr, "error: invalid --exclude-cidrs prefix %q: %v\n", raw, pErr)
+				return 2
+			}
+			opts.ExcludedCIDRs = append(opts.ExcludedCIDRs, pfx)
+		}
+	}
 
 	if resolversCSV != "" {
 		for _, r := range strings.Split(resolversCSV, ",") {
@@ -283,9 +303,20 @@ func runCertCmd(args []string) int {
 		return 2
 	}
 
-	rawBytes, err := os.ReadFile(fs.Arg(0))
+	fCert, err := os.Open(fs.Arg(0))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "read %s: %v\n", fs.Arg(0), err)
+		return 1
+	}
+	const maxCertFileBytes = 16 * 1024 * 1024
+	rawBytes, err := io.ReadAll(io.LimitReader(fCert, maxCertFileBytes+1))
+	_ = fCert.Close()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read %s: %v\n", fs.Arg(0), err)
+		return 1
+	}
+	if len(rawBytes) > maxCertFileBytes {
+		fmt.Fprintf(os.Stderr, "error: certificate file exceeds %d byte safety limit\n", maxCertFileBytes)
 		return 1
 	}
 
@@ -474,7 +505,7 @@ func writeRawChainsToDir(dir string, chains []model.RawCertChain) ([]string, err
 	}
 	var written []string
 	for _, ch := range chains {
-		if ch.ChainSHA256 == "" {
+		if !model.IsValidSHA256Hex(ch.ChainSHA256) {
 			continue
 		}
 		if ch.RawChainPEM != "" {

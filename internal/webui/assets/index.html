@@ -115,6 +115,10 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function safeHex(s) {
+  return String(s ?? '').toLowerCase().replace(/[^0-9a-f]/g, '');
+}
+
 function showView(name) {
   for (const v of ['dash','scans','cert']) {
     document.getElementById('view-' + v).classList.toggle('hidden', v !== name);
@@ -177,7 +181,7 @@ async function loadScans() {
   const rows = tbl.rows || [];
   document.getElementById('scans-table-box').innerHTML = rows.length === 0 ? 'No matching scans.' :
     `<table><thead><tr><th>ID</th><th>Domain</th><th>Rank</th><th>Grade</th><th>Version</th><th>Group/KEM</th><th>PQC Status</th><th>QUIC</th><th>Chrome / Firefox</th></tr></thead><tbody>` +
-    rows.map(r => `<tr class="clickable" onclick="openScan(${r[0]})">
+    rows.map(r => `<tr class="clickable" onclick="openScan(${Number(r[0]) || 0})">
       <td>#${esc(r[0])}</td><td><strong>${esc(r[3])}</strong><br/><small style="color:var(--muted)">${esc(r[4])} (${esc(r[2])})</small></td>
       <td>${r[5] !== '0' ? esc(r[5]) : '-'}</td><td>${gradeBadge(r[6])}</td>
       <td>${esc(r[7])}</td><td>${esc(r[9])}</td><td>${esc(r[10])}</td>
@@ -200,7 +204,7 @@ async function openScan(id) {
   const an = obs.analysis || {};
   let html = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
     <h2>Scan #${id} — ${esc(d.domain)} ${an.overall_grade ? gradeBadge(an.overall_grade) : ''}</h2>
-    <div>${chains.map((c,i) => `<a class="btn" href="/ui/api/chain/${esc(c.chain_sha256)}.pem">Download Raw Chain #${i+1} (.pem)</a>`).join(' ')}</div>
+    <div>${chains.map((c,i) => `<a class="btn" href="/ui/api/chain/${safeHex(c.chain_sha256)}.pem">Download Raw Chain #${i+1} (.pem)</a>`).join(' ')}</div>
   </div>`;
 
   if (an.pqc) {
@@ -209,7 +213,7 @@ async function openScan(id) {
   if (cas.length > 0 && cas[0].certificates && cas[0].certificates.length > 0) {
     const leaf = cas[0].certificates[0];
     html += `<p><strong>Primary Leaf Cert:</strong> ${esc(leaf.subject_dn)} (Issuer: ${esc(leaf.issuer_dn)}, ${leaf.validity_days}d)
-      <button onclick="inspectCert('${esc(leaf.sha256_fingerprint)}')">Open in Certsplainer 2.0</button></p>`;
+      <button onclick="inspectCert('${safeHex(leaf.sha256_fingerprint)}')">Open in Certsplainer 2.0</button></p>`;
   }
   if (an.findings && an.findings.length > 0) {
     html += `<table><thead><tr><th>Severity</th><th>Code</th><th>Finding</th><th>Remediation</th></tr></thead><tbody>` +
@@ -248,7 +252,7 @@ async function loadCert() {
 
   if (paths.length > 0) {
     html += `<h2>CA Trust Graph Paths (pki.db)</h2><table><thead><tr><th>Depth</th><th>Child</th><th>Issuer CA</th></tr></thead><tbody>` +
-      paths.map(p => `<tr><td>${p.depth}</td><td>${esc(p.child_cn)}</td><td><a href="#" style="color:var(--accent)" onclick="inspectCert('${esc(p.parent_sha256)}');return false;">${esc(p.parent_cn)} (${esc(p.parent_org)})</a></td></tr>`).join('') +
+      paths.map(p => `<tr><td>${Number(p.depth) || 0}</td><td>${esc(p.child_cn)}</td><td><a href="#" style="color:var(--accent)" onclick="inspectCert('${safeHex(p.parent_sha256)}');return false;">${esc(p.parent_cn)} (${esc(p.parent_org)})</a></td></tr>`).join('') +
       `</tbody></table>`;
   }
   if (scts.length > 0) {

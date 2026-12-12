@@ -506,8 +506,9 @@ func parseTLS12CertificateList(body []byte) ([][]byte, error) {
 	}
 	idx := 3
 	end := 3 + totalLen
+	const maxWireCertsPerChain = 32
 	var certs [][]byte
-	for idx+3 <= end {
+	for idx+3 <= end && len(certs) < maxWireCertsPerChain {
 		cLen := (int(body[idx]) << 16) | (int(body[idx+1]) << 8) | int(body[idx+2])
 		idx += 3
 		if cLen <= 0 || idx+cLen > end {

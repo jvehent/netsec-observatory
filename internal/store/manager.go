@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -8,11 +9,13 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -112,11 +115,11 @@ func Open(opts Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(absDir, 0755); err != nil {
+	if err := os.MkdirAll(absDir, 0700); err != nil {
 		return nil, fmt.Errorf("store: mkdir %s: %w", absDir, err)
 	}
 	if opts.MirrorChainsDir != "" {
-		if err := os.MkdirAll(opts.MirrorChainsDir, 0755); err != nil {
+		if err := os.MkdirAll(opts.MirrorChainsDir, 0700); err != nil {
 			return nil, fmt.Errorf("store: mkdir mirror %s: %w", opts.MirrorChainsDir, err)
 		}
 	}
@@ -144,7 +147,7 @@ func Open(opts Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	dec, err := zstd.NewReader(nil)
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(64*1024*1024))
 	if err != nil {
 		enc.Close()
 		return nil, err
@@ -306,9 +309,43 @@ func (m *Manager) CompressZstd(raw []byte) []byte {
 	return m.zstdEnc.EncodeAll(raw, make([]byte, 0, len(raw)/3))
 }
 
-// DecompressZstd decompresses a Zstd payload.
+// DecompressZstd decompresses a Zstd payload with a strict 32 MB output ceiling to prevent decompression bombs.
 func (m *Manager) DecompressZstd(compressed []byte) ([]byte, error) {
-	return m.zstdDec.DecodeAll(compressed, nil)
+	const maxDecompressed = 32 * 1024 * 1024
+	zr, err := zstd.NewReader(bytes.NewReader(compressed), zstd.WithDecoderMaxMemory(64*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	out, err := io.ReadAll(io.LimitReader(zr, maxDecompressed+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > maxDecompressed {
+		return nil, fmt.Errorf("zstd payload exceeds %d byte decompression limit", maxDecompressed)
+	}
+	return out, nil
+}
+
+// ValidateShardKey strictly validates a `YYYY_MM` monthly shard key to prevent path traversal and SQLite URI injection.
+func ValidateShardKey(key string) error {
+	if len(key) != 7 || key[4] != '_' {
+		return fmt.Errorf("invalid shard key %q (expected YYYY_MM)", key)
+	}
+	yr, err1 := strconv.Atoi(key[:4])
+	mo, err2 := strconv.Atoi(key[5:7])
+	if err1 != nil || err2 != nil || yr < 1970 || yr > 2100 || mo < 1 || mo > 12 {
+		return fmt.Errorf("invalid shard key %q (expected YYYY_MM)", key)
+	}
+	return nil
+}
+
+// HasShard reports whether a monthly shard key is currently registered in this store.
+func (m *Manager) HasShard(key string) bool {
+	m.shardMu.Lock()
+	defer m.shardMu.Unlock()
+	_, ok := m.shards[key]
+	return ok
 }
 
 // ListShardKeys returns sorted `YYYY_MM` shard keys currently available on disk.
@@ -323,15 +360,19 @@ func (m *Manager) ListShardKeys() []string {
 	return keys
 }
 
-// ShardPath returns the path to `scans_<key>.db`.
+// ShardPath returns the validated path to `scans_<key>.db`.
 func (m *Manager) ShardPath(key string) string {
+	if err := ValidateShardKey(key); err != nil {
+		return filepath.Join(m.dataDir, "scans_invalid.db")
+	}
 	return filepath.Join(m.dataDir, fmt.Sprintf("scans_%s.db", key))
 }
 
 // GetOrCreateShard returns (or creates) the monthly `scans_YYYY_MM.db` SQLite pair for t.
 func (m *Manager) GetOrCreateShard(t time.Time) (string, *sqlitePair, error) {
-	if t.IsZero() {
-		t = time.Now().UTC()
+	now := time.Now().UTC()
+	if t.IsZero() || t.Year() < 2020 || t.After(now.Add(48*time.Hour)) {
+		t = now
 	}
 	key := t.UTC().Format("2006_01")
 	return m.GetOrCreateShardByKey(key)
@@ -339,6 +380,9 @@ func (m *Manager) GetOrCreateShard(t time.Time) (string, *sqlitePair, error) {
 
 // GetOrCreateShardByKey returns (or creates) `scans_<key>.db`.
 func (m *Manager) GetOrCreateShardByKey(key string) (string, *sqlitePair, error) {
+	if err := ValidateShardKey(key); err != nil {
+		return "", nil, err
+	}
 	m.shardMu.Lock()
 	defer m.shardMu.Unlock()
 	if sp, ok := m.shards[key]; ok {
@@ -570,6 +614,7 @@ func (m *Manager) persistCoalesced(reqs []batchRequest) ([][]int64, error) {
 					if obs.ScannedAt.IsZero() {
 						obs.ScannedAt = time.Now().UTC()
 					}
+					canonicalizeObservationChains(obs)
 					if len(obs.ObservedRawChains) > 0 && len(obs.ChainAnalyses) == 0 {
 						evalHost := obs.Hostname
 						for _, ch := range obs.ObservedRawChains {
@@ -595,12 +640,17 @@ func (m *Manager) persistCoalesced(reqs []batchRequest) ([][]int64, error) {
 	// Phase 3: Group items by monthly `scans_YYYY_MM.db` shard and insert scans + child rows
 	byShard := make(map[string][]*indexedShardItem)
 	var allIndexed []*indexedShardItem
+	nowUTC := time.Now().UTC()
 	for rIdx := range reqs {
 		for j := range reqs[rIdx].items {
 			it := &reqs[rIdx].items[j]
-			ts := time.Now().UTC()
+			ts := nowUTC
 			if it.Observation != nil && !it.Observation.ScannedAt.IsZero() {
-				ts = it.Observation.ScannedAt.UTC()
+				cand := it.Observation.ScannedAt.UTC()
+				// Clamp out-of-range client timestamps so rogue submissions cannot spawn thousands of shard files!
+				if cand.Year() >= 2020 && !cand.After(nowUTC.Add(48*time.Hour)) {
+					ts = cand
+				}
 			}
 			key := ts.Format("2006_01")
 			ii := &indexedShardItem{reqIdx: rIdx, item: it}
@@ -729,7 +779,7 @@ func (m *Manager) persistPKIBatch(items []*SubmittedItem, nowStr string) error {
 		}
 
 		for _, rawCh := range obs.ObservedRawChains {
-			if rawCh.ChainSHA256 == "" {
+			if !model.IsValidSHA256Hex(rawCh.ChainSHA256) {
 				continue
 			}
 			if _, exists := m.chainMetaBySHA[rawCh.ChainSHA256]; exists {
@@ -873,12 +923,12 @@ func (m *Manager) persistPKIBatch(items []*SubmittedItem, nowStr string) error {
 			}
 
 			// Optional content-addressed mirror on disk (`<MirrorChainsDir>/<ab>/<cd>/<sha256>.pem`)
-			if m.opts.MirrorChainsDir != "" && len(rawCh.ChainSHA256) >= 4 {
+			if m.opts.MirrorChainsDir != "" && model.IsValidSHA256Hex(rawCh.ChainSHA256) {
 				subDir := filepath.Join(m.opts.MirrorChainsDir, rawCh.ChainSHA256[:2], rawCh.ChainSHA256[2:4])
-				if mkErr := os.MkdirAll(subDir, 0755); mkErr == nil {
-					_ = os.WriteFile(filepath.Join(subDir, rawCh.ChainSHA256+".pem"), []byte(rawPEM), 0644)
+				if mkErr := os.MkdirAll(subDir, 0700); mkErr == nil {
+					_ = os.WriteFile(filepath.Join(subDir, rawCh.ChainSHA256+".pem"), []byte(rawPEM), 0600)
 					if len(rawCh.RawWireCertMsg) > 0 {
-						_ = os.WriteFile(filepath.Join(subDir, rawCh.ChainSHA256+".wire.bin"), rawCh.RawWireCertMsg, 0644)
+						_ = os.WriteFile(filepath.Join(subDir, rawCh.ChainSHA256+".wire.bin"), rawCh.RawWireCertMsg, 0600)
 					}
 				}
 			}
@@ -889,9 +939,10 @@ func (m *Manager) persistPKIBatch(items []*SubmittedItem, nowStr string) error {
 }
 
 func decodePEMCerts(raw []byte) [][]byte {
+	const maxChainCerts = 32
 	var out [][]byte
 	rest := raw
-	for {
+	for len(out) < maxChainCerts {
 		var blk *pem.Block
 		blk, rest = pem.Decode(rest)
 		if blk == nil {
@@ -902,6 +953,55 @@ func decodePEMCerts(raw []byte) [][]byte {
 		}
 	}
 	return out
+}
+
+// canonicalizeObservationChains recomputes every submitted chain's SHA-256 digest from its actual
+// certificate/wire bytes and caps chain length to 32 certificates, preventing cache poisoning and path traversal.
+func canonicalizeObservationChains(obs *model.RawScanObservation) {
+	if obs == nil || len(obs.ObservedRawChains) == 0 {
+		return
+	}
+	remap := make(map[string]string)
+	kept := make([]model.RawCertChain, 0, len(obs.ObservedRawChains))
+	for _, ch := range obs.ObservedRawChains {
+		ders := ch.CertsDER
+		if len(ders) == 0 && ch.RawChainPEM != "" {
+			ders = decodePEMCerts([]byte(ch.RawChainPEM))
+		}
+		if len(ders) > 32 {
+			ders = ders[:32]
+			ch.CertsDER = ders
+		}
+		if len(ders) == 0 && len(ch.RawWireCertMsg) == 0 {
+			continue
+		}
+		actualSHA := model.ComputeChainSHA256(ders, ch.RawWireCertMsg)
+		if ch.ChainSHA256 != "" && ch.ChainSHA256 != actualSHA {
+			remap[ch.ChainSHA256] = actualSHA
+		}
+		ch.ChainSHA256 = actualSHA
+		kept = append(kept, ch)
+	}
+	obs.ObservedRawChains = kept
+	if len(remap) > 0 {
+		for i := range obs.ChainAnalyses {
+			if newSHA, ok := remap[obs.ChainAnalyses[i].ChainSHA256]; ok {
+				obs.ChainAnalyses[i].ChainSHA256 = newSHA
+			}
+		}
+		for i := range obs.Endpoints {
+			for j := range obs.Endpoints[i].PersonaHandshakes {
+				if newSHA, ok := remap[obs.Endpoints[i].PersonaHandshakes[j].ChainSHA256]; ok {
+					obs.Endpoints[i].PersonaHandshakes[j].ChainSHA256 = newSHA
+				}
+			}
+			if obs.Endpoints[i].QUIC != nil {
+				if newSHA, ok := remap[obs.Endpoints[i].QUIC.ChainSHA256]; ok {
+					obs.Endpoints[i].QUIC.ChainSHA256 = newSHA
+				}
+			}
+		}
+	}
 }
 
 func minimalParsedCertFromDER(pos int, shaHex string, der []byte) model.ParsedCertificate {

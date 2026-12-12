@@ -16,6 +16,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/jvehent/netsec-observatory/internal/fleet"
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 	"github.com/jvehent/netsec-observatory/internal/store"
 )
 
@@ -420,7 +421,8 @@ func runPathsCmd(args []string) int {
 			pShort = pShort[:16]
 		}
 		fmt.Fprintf(tw, "%d\t%s\t%s\t->\t%s\t%s\t%s\n",
-			e.Depth, e.ChildCN, cShort, e.ParentCN, e.ParentOrg, pShort)
+			e.Depth, netguard.SanitizeTerminal(e.ChildCN), cShort,
+			netguard.SanitizeTerminal(e.ParentCN), netguard.SanitizeTerminal(e.ParentOrg), pShort)
 	}
 	_ = tw.Flush()
 	return 0
@@ -471,7 +473,9 @@ func runIssuerEECountCmd(args []string) int {
 		if len(shaShort) > 16 {
 			shaShort = shaShort[:16]
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%v\t%s\n", r.EndEntityCount, r.SubjectCN, r.SubjectOrg, r.IsSelfSigned, shaShort)
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%v\t%s\n",
+			r.EndEntityCount, netguard.SanitizeTerminal(r.SubjectCN),
+			netguard.SanitizeTerminal(r.SubjectOrg), r.IsSelfSigned, shaShort)
 	}
 	_ = tw.Flush()
 	return 0
@@ -551,7 +555,11 @@ func runQueryCmd(args []string) int {
 		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(tw, strings.Join(tbl.Columns, "\t"))
 		for _, r := range tbl.Rows {
-			fmt.Fprintln(tw, strings.Join(r, "\t"))
+			clean := make([]string, len(r))
+			for i, cell := range r {
+				clean[i] = netguard.SanitizeTerminal(cell)
+			}
+			fmt.Fprintln(tw, strings.Join(clean, "\t"))
 		}
 		_ = tw.Flush()
 	}

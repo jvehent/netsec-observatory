@@ -7,7 +7,23 @@ import (
 	"text/tabwriter"
 
 	"github.com/jvehent/netsec-observatory/internal/model"
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 )
+
+func st(s string) string {
+	return netguard.SanitizeTerminal(s)
+}
+
+func stSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = netguard.SanitizeTerminal(s)
+	}
+	return out
+}
 
 type palette struct {
 	bold   string
@@ -36,25 +52,25 @@ func renderScanObservation(w io.Writer, obs *model.RawScanObservation, savedChai
 	pal := makePalette(color)
 
 	fmt.Fprintf(w, "%sTarget:%s %s (hostname=%s port=%d duration=%dms)\n",
-		pal.bold, pal.reset, obs.Target, obs.Hostname, obs.Port, obs.DurationMs)
+		pal.bold, pal.reset, st(obs.Target), st(obs.Hostname), obs.Port, obs.DurationMs)
 
 	if d := obs.DNS; d != nil {
 		fmt.Fprintf(w, "\n%s--- DNS Security ---%s\n", pal.bold, pal.reset)
 		if len(d.CNAMEChain) > 0 {
-			fmt.Fprintf(w, "CNAME        %s\n", strings.Join(d.CNAMEChain, " -> "))
+			fmt.Fprintf(w, "CNAME        %s\n", strings.Join(stSlice(d.CNAMEChain), " -> "))
 		}
 		if len(d.IPv4) > 0 {
-			fmt.Fprintf(w, "A (IPv4)     %s\n", strings.Join(d.IPv4, ", "))
+			fmt.Fprintf(w, "A (IPv4)     %s\n", strings.Join(stSlice(d.IPv4), ", "))
 		}
 		if len(d.IPv6) > 0 {
-			fmt.Fprintf(w, "AAAA (IPv6)  %s\n", strings.Join(d.IPv6, ", "))
+			fmt.Fprintf(w, "AAAA (IPv6)  %s\n", strings.Join(stSlice(d.IPv6), ", "))
 		}
 		if len(d.CAA) > 0 {
 			var tags []string
 			for _, c := range d.CAA {
-				tags = append(tags, fmt.Sprintf("%s=%q (flag=%d)", c.Tag, c.Value, c.Flag))
+				tags = append(tags, fmt.Sprintf("%s=%q (flag=%d)", st(c.Tag), st(c.Value), c.Flag))
 			}
-			fmt.Fprintf(w, "CAA (%s)  %s\n", d.CAAMatchedDomain, strings.Join(tags, ", "))
+			fmt.Fprintf(w, "CAA (%s)  %s\n", st(d.CAAMatchedDomain), strings.Join(tags, ", "))
 		} else {
 			fmt.Fprintf(w, "CAA          none\n")
 		}
@@ -64,11 +80,11 @@ func renderScanObservation(w io.Writer, obs *model.RawScanObservation, savedChai
 				if h.ECHConfigPresent {
 					echLabel = pal.green + "yes" + pal.reset
 					if len(h.ECHConfigs) > 0 && h.ECHConfigs[0].PublicName != "" {
-						echLabel += fmt.Sprintf(" (public_name=%s kem=0x%04x)", h.ECHConfigs[0].PublicName, h.ECHConfigs[0].KEMID)
+						echLabel += fmt.Sprintf(" (public_name=%s kem=0x%04x)", st(h.ECHConfigs[0].PublicName), h.ECHConfigs[0].KEMID)
 					}
 				}
 				fmt.Fprintf(w, "HTTPS RR     prio=%d target=%q alpn=[%s] ech=%s\n",
-					h.Priority, h.TargetName, strings.Join(h.ALPNs, ","), echLabel)
+					h.Priority, st(h.TargetName), strings.Join(stSlice(h.ALPNs), ","), echLabel)
 			}
 		}
 		if len(d.TLSA) > 0 {
@@ -95,7 +111,7 @@ func renderScanObservation(w io.Writer, obs *model.RawScanObservation, savedChai
 				fmt.Fprintf(w, "Protocols        %s\n", strings.Join(vers, ", "))
 				fmt.Fprintf(w, "Cipher Ordering  %s\n", colorizeOrdering(pal, wp.CipherOrdering))
 				if wp.ALPNSelected != "" {
-					fmt.Fprintf(w, "ALPN Selected    %s\n", wp.ALPNSelected)
+					fmt.Fprintf(w, "ALPN Selected    %s\n", st(wp.ALPNSelected))
 				}
 
 				fmt.Fprintf(w, "\n%s--- Ciphersuites ---%s\n", pal.bold, pal.reset)
@@ -181,15 +197,15 @@ func renderScanObservation(w io.Writer, obs *model.RawScanObservation, savedChai
 						cn = ls.SANs[0]
 					}
 					leafDesc = fmt.Sprintf("cn=%q issuer=%q key=%s sig=%s valid=%dd",
-						cn, ls.IssuerCN, keyInfo, ls.SignatureAlg, ls.ValidityDays)
+						st(cn), st(ls.IssuerCN), st(keyInfo), st(ls.SignatureAlg), ls.ValidityDays)
 				}
 				echNote := ""
 				if ph.Persona == "ech" {
 					echNote = fmt.Sprintf(" ech_accepted=%v", ph.ECHAccepted)
 				}
 				fmt.Fprintf(w, "[%-10s] %s %s group=%s alpn=%q chain=%s (%d certs)%s %s\n",
-					ph.Persona, ph.Version.String(), ph.CipherSuiteName, ph.NegotiatedGroupName,
-					ph.ALPN, chainShort, ph.ChainLength, echNote, leafDesc)
+					st(ph.Persona), ph.Version.String(), st(ph.CipherSuiteName), st(ph.NegotiatedGroupName),
+					st(ph.ALPN), st(chainShort), ph.ChainLength, echNote, leafDesc)
 			}
 		}
 
@@ -197,7 +213,7 @@ func renderScanObservation(w io.Writer, obs *model.RawScanObservation, savedChai
 			fmt.Fprintf(w, "\n%s--- QUIC / HTTP/3 (UDP:%d) ---%s\n", pal.bold, q.Port, pal.reset)
 			if q.Supported {
 				fmt.Fprintf(w, "%sSupported:%s version=%s cipher=%s group=%s alpn=%q http3_status=%d\n",
-					pal.green, pal.reset, q.QUICVersion, q.CipherSuiteName, q.NegotiatedGroupName, q.ALPN, q.HTTP3Status)
+					pal.green, pal.reset, st(q.QUICVersion), st(q.CipherSuiteName), st(q.NegotiatedGroupName), st(q.ALPN), q.HTTP3Status)
 			} else {
 				fmt.Fprintf(w, "Not supported (%s)\n", truncateErr(q.Error))
 			}
@@ -208,17 +224,17 @@ func renderScanObservation(w io.Writer, obs *model.RawScanObservation, savedChai
 			if h.Port80Attempted {
 				if h.Port80Open {
 					fmt.Fprintf(w, "HTTP:80      open -> redirects_to_https=%v (first_hop_same_host_https=%v, final=%s)\n",
-						h.Port80RedirectsToHTTPS, h.Port80FirstHopSameHostHTTPS, h.Port80FinalURL)
+						h.Port80RedirectsToHTTPS, h.Port80FirstHopSameHostHTTPS, st(h.Port80FinalURL))
 				} else {
 					fmt.Fprintf(w, "HTTP:80      closed/unreachable\n")
 				}
 			}
 			if h.HTTPSReachable {
 				fmt.Fprintf(w, "HTTPS:%-5d  %s status=%d server=%q alt-svc=%q\n",
-					ep.Port, h.HTTPSProtocol, h.HTTPSStatusCode, h.ServerHeader, h.AltSvc)
+					ep.Port, st(h.HTTPSProtocol), h.HTTPSStatusCode, st(h.ServerHeader), st(h.AltSvc))
 				if h.HSTS.Present {
 					fmt.Fprintf(w, "HSTS         %svalid=%v max-age=%d includeSubDomains=%v preload=%v%s (%q)\n",
-						pal.green, h.HSTS.ValidSyntax, h.HSTS.MaxAge, h.HSTS.IncludeSubDomains, h.HSTS.Preload, pal.reset, h.HSTS.RawHeader)
+						pal.green, h.HSTS.ValidSyntax, h.HSTS.MaxAge, h.HSTS.IncludeSubDomains, h.HSTS.Preload, pal.reset, st(h.HSTS.RawHeader))
 				} else {
 					fmt.Fprintf(w, "HSTS         %snot present%s\n", pal.yellow, pal.reset)
 				}
@@ -262,8 +278,8 @@ func renderChainAnalyses(w io.Writer, analyses []model.ChainAnalysis, pal palett
 
 		if len(ca.Certificates) > 0 {
 			leaf := ca.Certificates[0]
-			fmt.Fprintf(w, "Leaf Subject : %s\n", leaf.SubjectDN)
-			fmt.Fprintf(w, "Leaf Issuer  : %s\n", leaf.IssuerDN)
+			fmt.Fprintf(w, "Leaf Subject : %s\n", st(leaf.SubjectDN))
+			fmt.Fprintf(w, "Leaf Issuer  : %s\n", st(leaf.IssuerDN))
 			if len(leaf.SANDNSNames) > 0 {
 				sans := leaf.SANDNSNames
 				suffix := ""
@@ -271,18 +287,18 @@ func renderChainAnalyses(w io.Writer, analyses []model.ChainAnalysis, pal palett
 					suffix = fmt.Sprintf(" (+%d more)", len(sans)-8)
 					sans = sans[:8]
 				}
-				fmt.Fprintf(w, "SANs         : %s%s\n", strings.Join(sans, ", "), suffix)
+				fmt.Fprintf(w, "SANs         : %s%s\n", strings.Join(stSlice(sans), ", "), suffix)
 			}
 			fmt.Fprintf(w, "Validity     : %s -> %s (%d days, type=%s)\n",
-				leaf.NotBefore.Format("2006-01-02"), leaf.NotAfter.Format("2006-01-02"), leaf.ValidityDays, leaf.ValidationType)
+				leaf.NotBefore.Format("2006-01-02"), leaf.NotAfter.Format("2006-01-02"), leaf.ValidityDays, st(leaf.ValidationType))
 			fmt.Fprintf(w, "Key & Sig    : %s (%d bits %s) / %s | pin-sha256=%s\n",
-				leaf.KeyAlgorithm, leaf.KeyBits, leaf.CurveOrParam, leaf.SignatureAlgorithm, leaf.PinSHA256)
+				st(leaf.KeyAlgorithm), leaf.KeyBits, st(leaf.CurveOrParam), st(leaf.SignatureAlgorithm), st(leaf.PinSHA256))
 			if leaf.ZLint != nil {
 				fmt.Fprintf(w, "ZLint (Leaf) : errors=%d warnings=%d notices=%d\n",
 					leaf.ZLint.ErrorsCount, leaf.ZLint.WarningsCount, leaf.ZLint.NoticesCount)
 				for _, f := range leaf.ZLint.Findings {
 					if f.Status == "error" || f.Status == "fatal" || f.Status == "warn" {
-						fmt.Fprintf(w, "  - [%s] %s (%s): %s\n", f.Status, f.Name, f.Source, f.Details)
+						fmt.Fprintf(w, "  - [%s] %s (%s): %s\n", st(f.Status), st(f.Name), st(f.Source), st(f.Details))
 					}
 				}
 			}
@@ -298,11 +314,15 @@ func renderChainAnalyses(w io.Writer, analyses []model.ChainAnalysis, pal palett
 					role = "Intermediate"
 				}
 			}
+			fpShort := c.SHA256Fingerprint
+			if len(fpShort) > 12 {
+				fpShort = fpShort[:12]
+			}
 			fmt.Fprintf(w, "  [%d] %-12s CN=%q -> Issuer=%q (%s %db, sha256=%s...)\n",
-				c.PositionInChain, role, c.SubjectCN, c.IssuerCN, c.KeyAlgorithm, c.KeyBits, c.SHA256Fingerprint[:12])
+				c.PositionInChain, role, st(c.SubjectCN), st(c.IssuerCN), st(c.KeyAlgorithm), c.KeyBits, st(fpShort))
 		}
 		for _, anom := range ca.WireOrderAnomalies {
-			fmt.Fprintf(w, "  %s! Wire Anomaly:%s %s\n", pal.yellow, pal.reset, anom)
+			fmt.Fprintf(w, "  %s! Wire Anomaly:%s %s\n", pal.yellow, pal.reset, st(anom))
 		}
 
 		if len(ca.AllSCTs) > 0 {
@@ -313,7 +333,7 @@ func renderChainAnalyses(w io.Writer, analyses []model.ChainAnalysis, pal palett
 					sigTag = pal.green + "VALID" + pal.reset
 				}
 				fmt.Fprintf(w, "  - [%s] %s (%s, state=%s, source=%s, ts=%s)\n",
-					sigTag, sct.LogDescription, sct.LogOperator, sct.LogStatus, sct.Source, sct.Timestamp.Format("2006-01-02T15:04:05Z"))
+					sigTag, st(sct.LogDescription), st(sct.LogOperator), st(sct.LogStatus), st(sct.Source), sct.Timestamp.Format("2006-01-02T15:04:05Z"))
 			}
 		} else {
 			fmt.Fprintf(w, "SCTs         : none\n")
@@ -330,16 +350,16 @@ func renderVerdictLine(w io.Writer, label string, v model.BrowserTrustVerdict, p
 		badge = pal.green + "✓ " + string(v.Status) + pal.reset
 	}
 	extra := fmt.Sprintf("root=%q scts=%d/%d ops=%v sc081_max=%dd",
-		v.RootSubject, v.ValidSCTCount, v.RequiredSCTCount, v.DistinctCTOperators, v.SC081MaxAllowedDays)
+		st(v.RootSubject), v.ValidSCTCount, v.RequiredSCTCount, stSlice(v.DistinctCTOperators), v.SC081MaxAllowedDays)
 	if v.BrowserErrorCode != "" {
-		extra += " err=" + v.BrowserErrorCode
+		extra += " err=" + st(v.BrowserErrorCode)
 	}
 	fmt.Fprintf(w, "Trust %-7s: %s (%s)\n", label, badge, extra)
 	for _, r := range v.Reasons {
-		fmt.Fprintf(w, "  - reason : %s\n", r)
+		fmt.Fprintf(w, "  - reason : %s\n", st(r))
 	}
 	for _, wn := range v.Warnings {
-		fmt.Fprintf(w, "  - warning: %s\n", wn)
+		fmt.Fprintf(w, "  - warning: %s\n", st(wn))
 	}
 }
 
@@ -355,10 +375,11 @@ func colorizeOrdering(pal palette, ord model.OrderingPreference) string {
 }
 
 func truncateErr(s string) string {
-	if len(s) > 90 {
-		return s[:87] + "..."
+	clean := st(s)
+	if len(clean) > 90 {
+		return clean[:87] + "..."
 	}
-	return s
+	return clean
 }
 
 func renderAnalysisBundle(w io.Writer, b *model.AnalysisBundle, pal palette) {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/jvehent/netsec-observatory/internal/iana"
 	"github.com/jvehent/netsec-observatory/internal/model"
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 )
 
 func init() {
@@ -30,11 +32,13 @@ func init() {
 
 // QUICProbeOptions configures UDP QUIC + HTTP/3 probing.
 type QUICProbeOptions struct {
-	Hostname  string
-	IP        string
-	Port      int
-	Timeout   time.Duration
-	UserAgent string
+	Hostname        string
+	IP              string
+	Port            int
+	Timeout         time.Duration
+	UserAgent       string
+	AllowPrivateIPs bool
+	ExcludedCIDRs   []netip.Prefix
 }
 
 // ProbeQUIC dials a QUIC connection (advertising HTTP/3 and hybrid PQC ML-KEM key shares),
@@ -54,6 +58,11 @@ func ProbeQUIC(ctx context.Context, opts QUICProbeOptions) (*model.QUICObservati
 	obs := &model.QUICObservation{
 		Attempted: true,
 		Port:      opts.Port,
+	}
+
+	if err := netguard.ValidateEndpointIP(opts.IP, opts.AllowPrivateIPs, opts.ExcludedCIDRs); err != nil {
+		obs.Error = err.Error()
+		return obs, nil
 	}
 
 	qCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
@@ -78,9 +87,13 @@ func ProbeQUIC(ctx context.Context, opts QUICProbeOptions) (*model.QUICObservati
 			tls.CurveP384,
 		},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			capturedRawCerts = make([][]byte, len(rawCerts))
-			for i, rc := range rawCerts {
-				capturedRawCerts[i] = append([]byte(nil), rc...)
+			n := len(rawCerts)
+			if n > 32 {
+				n = 32
+			}
+			capturedRawCerts = make([][]byte, n)
+			for i := 0; i < n; i++ {
+				capturedRawCerts[i] = append([]byte(nil), rawCerts[i]...)
 			}
 			return nil
 		},
@@ -134,8 +147,9 @@ func ProbeQUIC(ctx context.Context, opts QUICProbeOptions) (*model.QUICObservati
 
 	// Execute an HTTP/3 GET / over the already-established QUIC connection!
 	h3Tr := &http3.Transport{
-		TLSClientConfig: tlsConf,
-		QUICConfig:      quicConf,
+		TLSClientConfig:        tlsConf,
+		QUICConfig:             quicConf,
+		MaxResponseHeaderBytes: 64 * 1024,
 	}
 	defer func() { _ = h3Tr.Close() }()
 
@@ -157,16 +171,17 @@ func ProbeQUIC(ctx context.Context, opts QUICProbeOptions) (*model.QUICObservati
 			_ = resp.Body.Close()
 
 			obs.HTTP3Status = resp.StatusCode
-			obs.HTTP3ServerHeader = resp.Header.Get("Server")
-			obs.HTTP3AltSvc = strings.Join(resp.Header.Values("Alt-Svc"), ", ")
+			obs.HTTP3ServerHeader = netguard.ClampString(resp.Header.Get("Server"), 1024)
+			obs.HTTP3AltSvc = netguard.ClampString(strings.Join(resp.Header.Values("Alt-Svc"), ", "), 4096)
 			if hstsVals := resp.Header.Values("Strict-Transport-Security"); len(hstsVals) > 0 {
 				parsedHSTS := ParseHSTSHeaders(hstsVals)
+				parsedHSTS.RawHeader = netguard.ClampString(parsedHSTS.RawHeader, 4096)
 				obs.HTTP3HSTS = &parsedHSTS
 			}
 			hdrs := make(map[string]string)
 			for _, k := range trackedSecurityHeaders {
 				if v := resp.Header.Get(k); v != "" {
-					hdrs[k] = v
+					hdrs[k] = netguard.ClampString(v, 4096)
 				}
 			}
 			if len(hdrs) > 0 {

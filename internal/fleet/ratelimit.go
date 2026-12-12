@@ -71,32 +71,47 @@ func (tb *TokenBucket) Wait(ctx context.Context, n float64) error {
 	}
 }
 
-// HostRateCoordinator spaces consecutive scans targeting the same destination IP or /24 (/48 IPv6) subnet
-// so co-hosted origin servers are never hammered back-to-back.
+// HostRateCoordinator bounds concurrent active scans per destination IP AND spaces consecutive scans
+// targeting the same destination IP or /24 (/48 IPv6) subnet BEFORE connections open, protecting
+// co-hosted origin servers and small VPS/appliances from connection storms.
 type HostRateCoordinator struct {
-	mu          sync.Mutex
-	minIPGap    time.Duration
-	lastByIP    map[netip.Addr]time.Time
-	lastByBlock map[netip.Prefix]time.Time
+	mu                 sync.Mutex
+	minIPGap           time.Duration
+	maxConcurrentPerIP int
+	activeByIP         map[netip.Addr]int
+	notifyCh           chan struct{}
+	lastByIP           map[netip.Addr]time.Time
+	lastByBlock        map[netip.Prefix]time.Time
 }
 
 // NewHostRateCoordinator constructs a per-IP / per-prefix spacing coordinator.
 func NewHostRateCoordinator(minIPGap time.Duration) *HostRateCoordinator {
+	return NewHostRateCoordinatorWithConcurrency(minIPGap, 0)
+}
+
+// NewHostRateCoordinatorWithConcurrency constructs a coordinator enforcing both maxConcurrentPerIP
+// active scans per destination IP and minIPGap spacing between consecutive scans to that IP.
+func NewHostRateCoordinatorWithConcurrency(minIPGap time.Duration, maxConcurrentPerIP int) *HostRateCoordinator {
 	return &HostRateCoordinator{
-		minIPGap:    minIPGap,
-		lastByIP:    make(map[netip.Addr]time.Time),
-		lastByBlock: make(map[netip.Prefix]time.Time),
+		minIPGap:           minIPGap,
+		maxConcurrentPerIP: maxConcurrentPerIP,
+		activeByIP:         make(map[netip.Addr]int),
+		notifyCh:           make(chan struct{}),
+		lastByIP:           make(map[netip.Addr]time.Time),
+		lastByBlock:        make(map[netip.Prefix]time.Time),
 	}
 }
 
-// WaitIP enforces polite minimum spacing before probing ipStr.
-func (c *HostRateCoordinator) WaitIP(ctx context.Context, ipStr string) error {
-	if c == nil || c.minIPGap <= 0 {
-		return nil
+// AcquireIP blocks until the caller may begin scanning ipStr (respecting maxConcurrentPerIP and minIPGap)
+// and returns an idempotent release function that MUST be called when probing ipStr completes.
+func (c *HostRateCoordinator) AcquireIP(ctx context.Context, ipStr string) (func(), error) {
+	noop := func() {}
+	if c == nil || (c.minIPGap <= 0 && c.maxConcurrentPerIP <= 0) {
+		return noop, nil
 	}
 	addr, err := netip.ParseAddr(ipStr)
 	if err != nil {
-		return nil
+		return noop, nil
 	}
 	addr = addr.Unmap()
 
@@ -107,37 +122,80 @@ func (c *HostRateCoordinator) WaitIP(ctx context.Context, ipStr string) error {
 		pfx, _ = addr.Prefix(48)
 	}
 
-	c.mu.Lock()
-	// Bound map size in long 1M-domain runs so memory never grows unbounded!
-	if len(c.lastByIP) > 65536 {
-		clear(c.lastByIP)
-		clear(c.lastByBlock)
-	}
-	now := time.Now()
-	nextOK := now
-	if t, ok := c.lastByIP[addr]; ok && t.Add(c.minIPGap).After(nextOK) {
-		nextOK = t.Add(c.minIPGap)
-	}
-	blockGap := c.minIPGap / 4
-	if blockGap > 0 {
-		if t, ok := c.lastByBlock[pfx]; ok && t.Add(blockGap).After(nextOK) {
-			nextOK = t.Add(blockGap)
+	// 1. Wait for per-IP active concurrency slot if maxConcurrentPerIP > 0
+	for {
+		c.mu.Lock()
+		if c.maxConcurrentPerIP <= 0 || c.activeByIP[addr] < c.maxConcurrentPerIP {
+			c.activeByIP[addr]++
+			// Compute spacing delay while holding lock
+			var waitDur time.Duration
+			if c.minIPGap > 0 {
+				if len(c.lastByIP) > 65536 {
+					clear(c.lastByIP)
+					clear(c.lastByBlock)
+				}
+				now := time.Now()
+				nextOK := now
+				if t, ok := c.lastByIP[addr]; ok && t.Add(c.minIPGap).After(nextOK) {
+					nextOK = t.Add(c.minIPGap)
+				}
+				blockGap := c.minIPGap / 4
+				if blockGap > 0 {
+					if t, ok := c.lastByBlock[pfx]; ok && t.Add(blockGap).After(nextOK) {
+						nextOK = t.Add(blockGap)
+					}
+				}
+				c.lastByIP[addr] = nextOK
+				c.lastByBlock[pfx] = nextOK
+				waitDur = nextOK.Sub(now)
+			}
+			c.mu.Unlock()
+
+			var once sync.Once
+			release := func() {
+				once.Do(func() {
+					c.mu.Lock()
+					cur := c.activeByIP[addr] - 1
+					if cur <= 0 {
+						delete(c.activeByIP, addr)
+					} else {
+						c.activeByIP[addr] = cur
+					}
+					ch := c.notifyCh
+					c.notifyCh = make(chan struct{})
+					c.mu.Unlock()
+					close(ch)
+				})
+			}
+
+			if waitDur > 0 {
+				timer := time.NewTimer(waitDur)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					release()
+					return noop, ctx.Err()
+				case <-timer.C:
+				}
+			}
+			return release, nil
+		}
+		waitCh := c.notifyCh
+		c.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return noop, ctx.Err()
+		case <-waitCh:
 		}
 	}
-	c.lastByIP[addr] = nextOK
-	c.lastByBlock[pfx] = nextOK
-	waitDur := nextOK.Sub(now)
-	c.mu.Unlock()
+}
 
-	if waitDur <= 0 {
-		return nil
+// WaitIP enforces polite minimum spacing for ipStr.
+func (c *HostRateCoordinator) WaitIP(ctx context.Context, ipStr string) error {
+	rel, err := c.AcquireIP(ctx, ipStr)
+	if rel != nil {
+		rel()
 	}
-	timer := time.NewTimer(waitDur)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return err
 }

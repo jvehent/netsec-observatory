@@ -52,14 +52,46 @@ func (h *Handler) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(b)
 }
 
+func validateOptionalShardParam(w http.ResponseWriter, r *http.Request) (string, bool) {
+	shard := strings.TrimSpace(r.URL.Query().Get("shard"))
+	if shard != "" {
+		if err := store.ValidateShardKey(shard); err != nil {
+			http.Error(w, "invalid shard parameter: "+err.Error(), http.StatusBadRequest)
+			return "", false
+		}
+	}
+	return shard, true
+}
+
+func escapeLikeQuery(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func isLowerHexPrefix(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	shard := r.URL.Query().Get("shard")
+	shard, ok := validateOptionalShardParam(w, r)
+	if !ok {
+		return
+	}
 
 	agents, _ := h.mgr.ListAgents()
 	campaigns, _ := h.mgr.ListCampaigns()
@@ -109,7 +141,10 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleSearchScans(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	shard := r.URL.Query().Get("shard")
+	shard, ok := validateOptionalShardParam(w, r)
+	if !ok {
+		return
+	}
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 200 {
@@ -124,10 +159,10 @@ func (h *Handler) handleSearchScans(w http.ResponseWriter, r *http.Request) {
 			       grade, preferred_version, preferred_cipher, preferred_group,
 			       pqc_kex_status, quic_h3, chrome_verdict, firefox_verdict, primary_cert_sha256, primary_chain_sha256
 			FROM scans
-			WHERE target_domain LIKE ?
+			WHERE target_domain LIKE ? ESCAPE '\'
 			ORDER BY id DESC
 			LIMIT ?
-		`, "%"+q+"%", limit)
+		`, "%"+escapeLikeQuery(q)+"%", limit)
 	} else {
 		tbl, err = h.mgr.ExecuteQuery(ctx, shard, `
 			SELECT id, scanned_at, vantage_id, target_domain, ip_addr, tranco_rank,
@@ -146,7 +181,10 @@ func (h *Handler) handleSearchScans(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleScanDetail(w http.ResponseWriter, r *http.Request) {
-	shard := r.URL.Query().Get("shard")
+	shard, ok := validateOptionalShardParam(w, r)
+	if !ok {
+		return
+	}
 	scanID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		http.Error(w, "invalid scan id", http.StatusBadRequest)
@@ -203,8 +241,8 @@ func (h *Handler) handleScanDetail(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleCertsplainer(w http.ResponseWriter, r *http.Request) {
 	shaPrefix := strings.ToLower(strings.TrimSpace(r.PathValue("sha256")))
-	if shaPrefix == "" {
-		http.Error(w, "missing sha256", http.StatusBadRequest)
+	if !isLowerHexPrefix(shaPrefix) {
+		http.Error(w, "invalid hexadecimal sha256 prefix", http.StatusBadRequest)
 		return
 	}
 
@@ -240,10 +278,14 @@ func (h *Handler) handleCertsplainer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleDownloadRawChain(w http.ResponseWriter, r *http.Request) {
+	shard, ok := validateOptionalShardParam(w, r)
+	if !ok {
+		return
+	}
 	rawParam := strings.TrimSuffix(r.PathValue("sha256"), ".pem")
-	rec, err := h.mgr.GetRawChain(r.Context(), rawParam, r.URL.Query().Get("shard"))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+	rec, err := h.mgr.GetRawChain(r.Context(), rawParam, shard)
+	if err != nil || !model.IsValidSHA256Hex(rec.ChainSHA256) {
+		http.Error(w, "chain not found", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-pem-file; charset=utf-8")

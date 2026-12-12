@@ -18,6 +18,7 @@ import (
 	"github.com/jvehent/netsec-observatory/internal/dnsprobe"
 	"github.com/jvehent/netsec-observatory/internal/iana"
 	"github.com/jvehent/netsec-observatory/internal/model"
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 	"github.com/jvehent/netsec-observatory/internal/refsync"
 	"github.com/jvehent/netsec-observatory/internal/tlsprobe"
 	"github.com/jvehent/netsec-observatory/internal/trustsim"
@@ -31,6 +32,9 @@ type ScanOptions struct {
 	QUICTimeout          time.Duration
 	DNSResolvers         []string
 	AllowPrivateIPs      bool
+	ExcludedDomains      []string
+	ExcludedCIDRs        []netip.Prefix
+	AcquireTargetIP      func(ctx context.Context, ip string) (release func(), err error)
 	IPv4Only             bool
 	IPv6Only             bool
 	ScanAllIPs           bool // By default scans primary IPv4 + primary IPv6; true scans every resolved A/AAAA
@@ -84,10 +88,14 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 	if err != nil {
 		return nil, err
 	}
+	if matchDomainOptOut(host, e.opts.ExcludedDomains) {
+		return nil, fmt.Errorf("target %q is excluded by do-not-scan policy", host)
+	}
 
 	dnsOpts := dnsprobe.DefaultOptions()
 	dnsOpts.Resolvers = e.opts.DNSResolvers
 	dnsOpts.AllowPrivateIPs = e.opts.AllowPrivateIPs
+	dnsOpts.ExcludedCIDRs = e.opts.ExcludedCIDRs
 	dnsOpts.Port = port
 	dnsOpts.Timeout = e.opts.ConnectTimeout
 
@@ -111,9 +119,12 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 				echConfigList = h.ECHConfigListRaw
 			}
 			if dnsQUICPort == 0 && h.Port > 0 {
-				for _, alpn := range h.ALPNs {
-					if alpn == "h3" {
-						dnsQUICPort = int(h.Port)
+				candPort := int(h.Port)
+				if e.opts.AllowPrivateIPs || netguard.IsAllowedAlternateQUICPort(candPort) {
+					for _, alpn := range h.ALPNs {
+						if alpn == "h3" {
+							dnsQUICPort = candPort
+						}
 					}
 				}
 			}
@@ -165,6 +176,20 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if err := netguard.ValidateEndpointIP(ipStr, e.opts.AllowPrivateIPs, e.opts.ExcludedCIDRs); err != nil {
+			return nil, err
+		}
+
+		// Enforce per-IP active-concurrency and minimum-spacing rate coordination BEFORE opening connections!
+		var releaseIP func()
+		if e.opts.AcquireTargetIP != nil {
+			rel, gErr := e.opts.AcquireTargetIP(ctx, ipStr)
+			if gErr != nil {
+				return nil, gErr
+			}
+			releaseIP = rel
+		}
+
 		addrObj, _ := netip.ParseAddr(ipStr)
 		ipVer := 4
 		if addrObj.Is6() {
@@ -181,6 +206,8 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 		wireOpts.ConnectTimeout = e.opts.ConnectTimeout
 		wireOpts.HandshakeTimeout = e.opts.HandshakeTimeout
 		wireOpts.FastSurveyMode = isFast
+		wireOpts.EnforcePublicIPs = !e.opts.AllowPrivateIPs
+		wireOpts.ExcludedCIDRs = e.opts.ExcludedCIDRs
 		wireOpts.SNI = sni
 		if sni == "" {
 			wireOpts.DisableSNI = true
@@ -212,12 +239,14 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 				go func() {
 					defer laneWG.Done()
 					ep.HTTP = ProbeHTTP(ctx, HTTPProbeOptions{
-						Hostname:  host,
-						IP:        ipStr,
-						HTTPSPort: port,
-						HTTPPort:  e.opts.HTTPPort,
-						Timeout:   e.opts.HandshakeTimeout,
-						UserAgent: e.opts.UserAgent,
+						Hostname:        host,
+						IP:              ipStr,
+						HTTPSPort:       port,
+						HTTPPort:        e.opts.HTTPPort,
+						Timeout:         e.opts.HandshakeTimeout,
+						UserAgent:       e.opts.UserAgent,
+						AllowPrivateIPs: e.opts.AllowPrivateIPs,
+						ExcludedCIDRs:   e.opts.ExcludedCIDRs,
 					})
 				}()
 			}
@@ -239,11 +268,13 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 						}
 					}
 					quicObs, quicChain := ProbeQUIC(ctx, QUICProbeOptions{
-						Hostname:  host,
-						IP:        ipStr,
-						Port:      quicPort,
-						Timeout:   qTimeout,
-						UserAgent: e.opts.UserAgent,
+						Hostname:        host,
+						IP:              ipStr,
+						Port:            quicPort,
+						Timeout:         qTimeout,
+						UserAgent:       e.opts.UserAgent,
+						AllowPrivateIPs: e.opts.AllowPrivateIPs,
+						ExcludedCIDRs:   e.opts.ExcludedCIDRs,
 					})
 					ep.QUIC = quicObs
 					if quicChain != nil {
@@ -254,15 +285,19 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 
 			laneWG.Wait()
 
-			// If HTTP Alt-Svc advertised a custom non-default UDP port for h3 and initial UDP:443 failed, probe that Alt-Svc port!
+			// If HTTP Alt-Svc advertised a custom non-default UDP port for h3 and initial UDP:443 failed, probe that Alt-Svc port
+			// ONLY if the advertised UDP port passes anti-amplification / privileged-port validation!
 			if !e.opts.DisableQUIC && ep.HTTP != nil && ep.HTTP.H3AdvertisedAltSvc && (ep.QUIC == nil || !ep.QUIC.Supported) {
-				if _, altPort := ParseAltSvcHTTP3(ep.HTTP.AltSvc); altPort > 0 && altPort != port && altPort != dnsQUICPort {
+				if _, altPort := ParseAltSvcHTTP3(ep.HTTP.AltSvc); altPort > 0 && altPort != port && altPort != dnsQUICPort &&
+					(e.opts.AllowPrivateIPs || netguard.IsAllowedAlternateQUICPort(altPort)) {
 					quicObs, quicChain := ProbeQUIC(ctx, QUICProbeOptions{
-						Hostname:  host,
-						IP:        ipStr,
-						Port:      altPort,
-						Timeout:   e.opts.HandshakeTimeout,
-						UserAgent: e.opts.UserAgent,
+						Hostname:        host,
+						IP:              ipStr,
+						Port:            altPort,
+						Timeout:         e.opts.HandshakeTimeout,
+						UserAgent:       e.opts.UserAgent,
+						AllowPrivateIPs: e.opts.AllowPrivateIPs,
+						ExcludedCIDRs:   e.opts.ExcludedCIDRs,
 					})
 					ep.QUIC = quicObs
 					if quicChain != nil {
@@ -272,6 +307,9 @@ func (e *Engine) Scan(ctx context.Context, target string) (*model.RawScanObserva
 			}
 		}
 
+		if releaseIP != nil {
+			releaseIP()
+		}
 		out.Endpoints = append(out.Endpoints, ep)
 	}
 
@@ -459,7 +497,7 @@ func (e *Engine) runStdlibOrRawPersona(
 	}
 
 	dial := func(dCtx context.Context) (net.Conn, error) {
-		d := net.Dialer{Timeout: e.opts.ConnectTimeout}
+		d := netguard.NewDialer(e.opts.ConnectTimeout, e.opts.AllowPrivateIPs, e.opts.ExcludedCIDRs)
 		return d.DialContext(dCtx, "tcp", formatIPPort(ip, port))
 	}
 
@@ -480,9 +518,13 @@ func (e *Engine) runStdlibOrRawPersona(
 			tls.CurveP521,
 		},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			capturedRaw = make([][]byte, len(rawCerts))
-			for i, r := range rawCerts {
-				capturedRaw[i] = append([]byte(nil), r...)
+			n := len(rawCerts)
+			if n > 32 {
+				n = 32
+			}
+			capturedRaw = make([][]byte, n)
+			for i := 0; i < n; i++ {
+				capturedRaw[i] = append([]byte(nil), rawCerts[i]...)
 			}
 			return nil
 		},
@@ -574,7 +616,7 @@ func (e *Engine) runSignaturePersona(
 	tls12Ciphers []uint16,
 ) (model.PersonaHandshake, *model.RawCertChain) {
 	dial := func(dCtx context.Context) (net.Conn, error) {
-		d := net.Dialer{Timeout: e.opts.ConnectTimeout}
+		d := netguard.NewDialer(e.opts.ConnectTimeout, e.opts.AllowPrivateIPs, e.opts.ExcludedCIDRs)
 		return d.DialContext(dCtx, "tcp", formatIPPort(ip, port))
 	}
 
@@ -658,3 +700,20 @@ func parseTargetHostPort(target string, defaultPort int) (string, int, error) {
 
 // Unused helper guard if slices needed in future filters
 var _ = slices.Contains[[]string, string]
+
+func matchDomainOptOut(host string, excluded []string) bool {
+	if len(excluded) == 0 {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	for _, pat := range excluded {
+		p := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pat), "."))
+		if p == "" {
+			continue
+		}
+		if h == p || strings.HasSuffix(h, "."+p) {
+			return true
+		}
+	}
+	return false
+}

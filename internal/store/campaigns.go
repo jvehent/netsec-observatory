@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 )
 
 // CampaignRecord summarizes an orchestrator scan campaign in `state.db`.
@@ -63,19 +66,144 @@ type CreateCampaignRequest struct {
 	Targets     []DomainTarget `json:"targets"`
 }
 
-// AddDoNotScan adds a domain or CIDR exclusion entry to `state.db`.
+// AddDoNotScan validates and adds a domain or CIDR exclusion entry to `state.db`,
+// immediately cancelling any queued `pending` scan_jobs matching an excluded domain.
 func (m *Manager) AddDoNotScan(pattern, kind, reason string) error {
+	norm := strings.ToLower(strings.TrimSpace(pattern))
+	if norm == "" {
+		return fmt.Errorf("do_not_scan pattern is required")
+	}
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "" {
+		if _, err := netip.ParsePrefix(norm); err == nil {
+			kind = "cidr"
+		} else if _, err := netip.ParseAddr(norm); err == nil {
+			kind = "cidr"
+		} else {
+			kind = "domain"
+		}
+	}
+
+	switch kind {
+	case "cidr":
+		if pfx, err := netip.ParsePrefix(norm); err == nil {
+			norm = pfx.Masked().String()
+		} else if addr, aErr := netip.ParseAddr(norm); aErr == nil {
+			addr = addr.Unmap()
+			norm = netip.PrefixFrom(addr, addr.BitLen()).String()
+		} else {
+			return fmt.Errorf("invalid CIDR or IP pattern %q", pattern)
+		}
+	case "domain":
+		norm = strings.TrimPrefix(norm, "*.")
+		norm = strings.Trim(norm, ".")
+		if err := netguard.ValidateHostname(norm); err != nil {
+			return fmt.Errorf("invalid domain pattern %q: %w", pattern, err)
+		}
+	default:
+		return fmt.Errorf("invalid do_not_scan kind %q (must be 'domain' or 'cidr')", kind)
+	}
+
+	reason = netguard.ClampString(strings.TrimSpace(reason), 512)
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+
 	m.stateWriteMu.Lock()
 	defer m.stateWriteMu.Unlock()
-	norm := strings.ToLower(strings.TrimSpace(pattern))
-	if kind == "" {
-		kind = "domain"
+
+	tx, err := m.stateDB.writer.Begin()
+	if err != nil {
+		return err
 	}
-	_, err := m.stateDB.writer.Exec(
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(
 		`INSERT OR REPLACE INTO do_not_scan(pattern, kind, reason, added_at) VALUES (?, ?, ?, ?)`,
-		norm, kind, reason, time.Now().UTC().Format(time.RFC3339),
-	)
-	return err
+		norm, kind, reason, nowStr,
+	); err != nil {
+		return err
+	}
+
+	// Cancel any pending scan_jobs matching the newly excluded domain or its subdomains!
+	if kind == "domain" {
+		subLike := "%." + escapeSQLiteLike(norm)
+		rows, qErr := tx.Query(`
+			SELECT campaign_id, COUNT(*)
+			FROM scan_jobs
+			WHERE status = 'pending' AND (target_domain = ? OR target_domain LIKE ? ESCAPE '\')
+			GROUP BY campaign_id
+		`, norm, subLike)
+		type campCancel struct {
+			id  int64
+			cnt int
+		}
+		var cancels []campCancel
+		if qErr == nil {
+			for rows.Next() {
+				var cc campCancel
+				if rows.Scan(&cc.id, &cc.cnt) == nil && cc.cnt > 0 {
+					cancels = append(cancels, cc)
+				}
+			}
+			rows.Close()
+		}
+		if len(cancels) > 0 {
+			_, _ = tx.Exec(`
+				UPDATE scan_jobs
+				SET status = 'failed', last_error = 'excluded by do_not_scan policy', completed_at = ?
+				WHERE status = 'pending' AND (target_domain = ? OR target_domain LIKE ? ESCAPE '\')
+			`, nowStr, norm, subLike)
+			for _, cc := range cancels {
+				_, _ = tx.Exec(`
+					UPDATE campaigns
+					SET failed_count = failed_count + ?,
+					    status = CASE WHEN (completed_count + failed_count + ?) >= total_targets THEN 'completed' ELSE status END,
+					    updated_at = ?
+					WHERE id = ?
+				`, cc.cnt, cc.cnt, nowStr, cc.id)
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
+// ListDoNotScanRules returns all active domain and CIDR opt-out patterns from `state.db`.
+func (m *Manager) ListDoNotScanRules() (domains []string, cidrs []string, err error) {
+	rows, err := m.stateDB.reader.Query(`SELECT pattern, kind FROM do_not_scan ORDER BY pattern ASC`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p, k string
+		if rows.Scan(&p, &k) == nil {
+			switch k {
+			case "cidr":
+				cidrs = append(cidrs, p)
+			case "domain":
+				domains = append(domains, p)
+			}
+		}
+	}
+	return domains, cidrs, rows.Err()
+}
+
+func (m *Manager) loadExcludedCIDRs() []netip.Prefix {
+	var out []netip.Prefix
+	rows, err := m.stateDB.reader.Query(`SELECT pattern FROM do_not_scan WHERE kind = 'cidr'`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p string
+		if rows.Scan(&p) == nil {
+			if pfx, pErr := netip.ParsePrefix(p); pErr == nil {
+				out = append(out, pfx)
+			}
+		}
+	}
+	return out
 }
 
 func (m *Manager) loadExcludedDomains() map[string]bool {
@@ -141,14 +269,31 @@ func (m *Manager) CreateCampaign(ctx context.Context, req CreateCampaignRequest)
 	}
 
 	excluded := m.loadExcludedDomains()
+	excludedCIDRs := m.loadExcludedCIDRs()
 	filtered := make([]DomainTarget, 0, len(req.Targets))
 	for _, t := range req.Targets {
-		if !isDomainExcluded(t.Domain, excluded) {
-			if t.Port <= 0 {
-				t.Port = 443
-			}
-			filtered = append(filtered, t)
+		dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t.Domain), "."))
+		if dom == "" || isDomainExcluded(dom, excluded) {
+			continue
 		}
+		if addr, err := netip.ParseAddr(dom); err == nil {
+			u := addr.Unmap()
+			skipIP := false
+			for _, pfx := range excludedCIDRs {
+				if pfx.Contains(u) {
+					skipIP = true
+					break
+				}
+			}
+			if skipIP {
+				continue
+			}
+		}
+		t.Domain = dom
+		if t.Port <= 0 {
+			t.Port = 443
+		}
+		filtered = append(filtered, t)
 	}
 	if len(filtered) == 0 {
 		return nil, fmt.Errorf("all target domains were excluded by do_not_scan rules")

@@ -17,6 +17,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/jvehent/netsec-observatory/internal/model"
+	"github.com/jvehent/netsec-observatory/internal/netguard"
 	"github.com/jvehent/netsec-observatory/internal/refsync"
 	"github.com/jvehent/netsec-observatory/internal/webpki"
 )
@@ -98,6 +100,10 @@ func (s *Simulator) EvaluateChain(ctx context.Context, rawChain model.RawCertCha
 		analysis.Chrome = model.BrowserTrustVerdict{Browser: "chrome", Status: model.TrustStatusUntrustedIncompleteChain, Reasons: []string{"empty certificate chain"}}
 		analysis.Firefox = model.BrowserTrustVerdict{Browser: "firefox", Status: model.TrustStatusUntrustedIncompleteChain, Reasons: []string{"empty certificate chain"}}
 		return analysis
+	}
+	const maxChainCerts = 32
+	if len(certsDER) > maxChainCerts {
+		certsDER = certsDER[:maxChainCerts]
 	}
 
 	// 1. Parse all certificates in wire order (+ zlint)
@@ -421,16 +427,26 @@ func (s *Simulator) buildVerifiedChain(
 	}
 
 	if browser == "chrome" && s.opts.EnableChromeAIA {
-		// Walk AIA caIssuers up to 3 hops starting from deepest cert we have
+		// Walk AIA caIssuers up to 3 hops starting from deepest cert we have,
+		// strictly capping total fetches per chain to prevent amplification DoS.
+		const maxAIAFetchesPerChain = 4
+		const maxAIAURLsPerCert = 2
 		curCerts := append([]*x509.Certificate{leaf}, parsedWireInterms...)
 		fetchedAny := false
-		for hop := 0; hop < 3; hop++ {
+		fetchesUsed := 0
+		for hop := 0; hop < 3 && fetchesUsed < maxAIAFetchesPerChain; hop++ {
 			var nextCerts []*x509.Certificate
 			for _, c := range curCerts {
+				perCert := 0
 				for _, u := range c.IssuingCertificateURL {
-					if !strings.HasPrefix(strings.ToLower(u), "http://") && !strings.HasPrefix(strings.ToLower(u), "https://") {
+					if fetchesUsed >= maxAIAFetchesPerChain || perCert >= maxAIAURLsPerCert {
+						break
+					}
+					if len(u) > 2048 || (!strings.HasPrefix(strings.ToLower(u), "http://") && !strings.HasPrefix(strings.ToLower(u), "https://")) {
 						continue
 					}
+					fetchesUsed++
+					perCert++
 					ders, fErr := s.fetchAIA(ctx, u)
 					if fErr != nil {
 						continue
@@ -492,9 +508,12 @@ func (s *Simulator) buildVerifiedChain(
 	return nil, false, false, err
 }
 
-func (s *Simulator) fetchAIA(ctx context.Context, url string) ([][]byte, error) {
+func (s *Simulator) fetchAIA(ctx context.Context, rawURL string) ([][]byte, error) {
+	if len(rawURL) > 2048 {
+		return nil, errors.New("AIA URL too long")
+	}
 	s.aiaMu.Lock()
-	if cached, ok := s.aiaCache[url]; ok {
+	if cached, ok := s.aiaCache[rawURL]; ok {
 		s.aiaMu.Unlock()
 		return cached, nil
 	}
@@ -503,24 +522,83 @@ func (s *Simulator) fetchAIA(ctx context.Context, url string) ([][]byte, error) 
 	var ders [][]byte
 	var err error
 	if s.opts.AIAFetch != nil {
-		ders, err = s.opts.AIAFetch(ctx, url)
+		ders, err = s.opts.AIAFetch(ctx, rawURL)
 	} else {
-		ders, err = defaultHTTPFetchAIA(ctx, url)
+		ders, err = defaultHTTPFetchAIA(ctx, rawURL)
 	}
 	if err == nil && len(ders) > 0 {
 		s.aiaMu.Lock()
-		s.aiaCache[url] = ders
+		// Bound in-memory cache so millions of untrusted AIA URLs cannot exhaust RAM.
+		if len(s.aiaCache) >= 4096 {
+			clear(s.aiaCache)
+		}
+		s.aiaCache[rawURL] = ders
 		s.aiaMu.Unlock()
 	}
 	return ders, err
 }
 
-func defaultHTTPFetchAIA(ctx context.Context, url string) ([][]byte, error) {
-	client := &http.Client{Timeout: 4 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func validatePublicAIAURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("AIA: nil URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("AIA: unsupported scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return errors.New("AIA: userinfo forbidden in URL")
+	}
+	port := u.Port()
+	if port != "" && port != "80" && port != "443" {
+		return fmt.Errorf("AIA: non-standard port %q blocked", port)
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if err := netguard.ValidateHostname(host); err != nil {
+		return fmt.Errorf("AIA: invalid host: %w", err)
+	}
+	if net.ParseIP(host) != nil {
+		return netguard.ValidateEndpointIP(host, false, nil)
+	}
+	if netguard.IsNonPublicSpecialDomain(host) {
+		return fmt.Errorf("AIA: non-public domain %q blocked", host)
+	}
+	return nil
+}
+
+func defaultHTTPFetchAIA(ctx context.Context, rawURL string) ([][]byte, error) {
+	parsedURL, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, err
 	}
+	if err := validatePublicAIAURL(parsedURL); err != nil {
+		return nil, err
+	}
+
+	safeDialer := netguard.NewDialer(3*time.Second, false, nil)
+	tr := &http.Transport{
+		DisableKeepAlives:      true,
+		DialContext:            safeDialer.DialContext,
+		MaxResponseHeaderBytes: 32 * 1024,
+		ResponseHeaderTimeout:  3 * time.Second,
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   4 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("AIA: too many redirects")
+			}
+			return validatePublicAIAURL(req.URL)
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "NetSecObservatory-AIA/1.0 (+https://github.com/jvehent/netsec-observatory)")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -537,11 +615,12 @@ func defaultHTTPFetchAIA(ctx context.Context, url string) ([][]byte, error) {
 }
 
 func decodeAIACertBytes(body []byte) [][]byte {
+	const maxAIACerts = 4
 	var out [][]byte
 	// 1. Try PEM
 	if bytes.Contains(body, []byte("-----BEGIN")) {
 		rest := body
-		for {
+		for len(out) < maxAIACerts {
 			var blk *pem.Block
 			blk, rest = pem.Decode(rest)
 			if blk == nil {
